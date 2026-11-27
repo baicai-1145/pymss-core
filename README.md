@@ -74,6 +74,26 @@ model.eval()
 - Use `get_model_from_config("auto", "config.yaml")` to detect the architecture from YAML. `detect_model_type(config)` exposes the same detection for an already loaded configuration. Unknown or conflicting architectures raise `ModelTypeDetectionError` (a `RuntimeError` subclass); an explicit model type overrides detection.
 - `bs_roformer` also loads BS PolarFormer checkpoints when the matching YAML sets `model.use_pope: true`.
 
+### BS-RoFormer architecture variants
+
+`bs_roformer` accepts `model.variant` (or a `variant=` keyword), which rewires the dual-path backbone while keeping the
+STFT / BandSplit / MaskEstimator / iSTFT interface identical:
+
+| `variant` | Mechanism |
+|---|---|
+| `baseline` | stock 6 time + 6 frequency transformers |
+| `conv_time` | gated depthwise `Conv1d(k=31)` blocks replace every time transformer |
+| `conv_time_d8` | parallel dilated `{1, 8}` convolutions + gate dropout |
+| `conv_time_d16` | parallel dilated `{1, 4, 16}` convolutions + gate dropout |
+| `pool_kv` | 4 conv blocks + 2 four-frame K/V-pooled time attentions (layers 0 and 4) |
+| `static_stride` | `pool_kv` time axis + static band mixing / block-rate routing on the frequency axis |
+| `hourglass` | per-layer stride and latent-band allocation on both axes |
+| `hourglass_fast` | more aggressive allocation than `hourglass` |
+
+Variants require `depth=6` and `skip_connection: false`, and cannot be combined with `conformer` or `use_pope`.
+Display spellings such as `PoolKV` or `Hourglass-Fast` are normalized by `normalize_roformer_variant`.
+Measured SI-SDR and cost for each variant live in the `roformer-exp` meta repository.
+
 After inference has finished, clear model-owned derived caches before releasing the model:
 
 ```python
