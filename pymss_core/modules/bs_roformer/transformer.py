@@ -1,3 +1,4 @@
+import os
 import torch
 from pymss_core.runtime_cache import _clear_cache_dicts
 import torch.nn.functional as F
@@ -45,6 +46,14 @@ def _xformers_attention(q, k, v, dropout_p): import xformers.ops as xops; return
 #: Devices where the complex-multiply path measured fastest (4.7x on CUDA/MPS).
 _COMPLEX_ROTARY_DEVICES = frozenset({"cuda", "mps"})
 
+#: Runtime fastpath toggles (CPU fp32 inference & band-bmm layout).
+FAST = {
+    "conv2d_cl": True,
+    "band_bmm": True,
+    "rms_norm": True,
+    "rope_no_cat": True,
+}
+
 
 def apply_rotary_emb_fast(cos, sin, t):
     """Rotate ``t`` and return ``[even | odd]`` halves instead of interleaved pairs.
@@ -72,7 +81,43 @@ def apply_rotary_emb_fast(cos, sin, t):
         return torch.view_as_real(rotated).reshape_as(t)
     even = t[..., ::2] * cos - t[..., 1::2] * sin
     odd = t[..., 1::2] * cos + t[..., ::2] * sin
-    return torch.cat((even, odd), dim=-1)
+    if not FAST["rope_no_cat"]:
+        return torch.cat((even, odd), dim=-1)
+    out = torch.empty(*t.shape[:-1], 2, t.shape[-1] // 2, dtype=t.dtype, device=t.device)
+    out[..., 0, :] = even
+    out[..., 1, :] = odd
+    return out.reshape(t.shape)
+
+
+def cached_rotary_cos_sin_interleaved(rotary_embed, seq_len, device, dtype):
+    """Full-width cos/sin in ``npu_rotary_mul(interleave)`` layout, cached on the module."""
+    cos, sin = cached_rotary_cos_sin(rotary_embed, seq_len, device, dtype)
+    cache = getattr(rotary_embed, "_pymss_cos_sin_il_cache", None)
+    if cache is None:
+        rotary_embed._pymss_cos_sin_il_cache = cache = {}
+    key = (seq_len, device.type, device.index, dtype)
+    hit = cache.get(key)
+    if hit is None:
+        hit = (cos.repeat_interleave(2, -1).contiguous(), sin.repeat_interleave(2, -1).contiguous())
+        cache.clear()
+        cache[key] = hit
+    return hit
+
+
+def npu_rope(rotary_embed, t, seq_len, pos=None):
+    """Rotate ``t`` with the fused CANN kernel when explicitly opted in via ``PYMSS_NPU_ROPE=1``."""
+    if os.environ.get("PYMSS_NPU_ROPE", "0").lower() not in ("1", "true", "yes"):
+        return None
+    if t.device.type != "npu":
+        return None
+    try:
+        import torch_npu
+        cos2, sin2 = cached_rotary_cos_sin_interleaved(rotary_embed, seq_len, t.device, t.dtype)
+        if pos is not None:
+            cos2, sin2 = cos2.index_select(1, pos), sin2.index_select(1, pos)
+        return torch_npu.npu_rotary_mul(t, cos2, sin2, rotary_mode="interleave")
+    except Exception:
+        return None
 
 
 def cached_rotary_cos_sin(rotary_embed, seq_len, device, dtype):
@@ -84,7 +129,12 @@ def cached_rotary_cos_sin(rotary_embed, seq_len, device, dtype):
     freqs = rotary_embed.forward(lambda: rotary_embed.get_seq_pos(seq_len, device=device, dtype=phase_dtype, offset=0), cache_key=f"freqs:{seq_len}|offset:0")[None, :, None, :].to(device=device, dtype=phase_dtype)
     cache[key] = cached = (freqs[..., ::2].cos().to(dtype=dtype), freqs[..., ::2].sin().to(dtype=dtype))
     return cached
-def rotate_qk_fast_bnhd(rotary_embed, q, k): cos, sin = cached_rotary_cos_sin(rotary_embed, q.shape[1], q.device, q.dtype); return apply_rotary_emb_fast(cos, sin, q), apply_rotary_emb_fast(cos, sin, k)
+def rotate_qk_fast_bnhd(rotary_embed, q, k):
+    fused = npu_rope(rotary_embed, q, q.shape[1]) if q.shape[1] == k.shape[1] else None
+    if fused is not None:
+        return fused, npu_rope(rotary_embed, k, k.shape[1])
+    cos, sin = cached_rotary_cos_sin(rotary_embed, q.shape[1], q.device, q.dtype)
+    return apply_rotary_emb_fast(cos, sin, q), apply_rotary_emb_fast(cos, sin, k)
 def qkv_to_bnhd(qkv, heads): b, n, _ = qkv.shape; return qkv.view(b, n, 3, heads, -1).unbind(dim=2)
 class RMSNorm(Module):
     def __init__(self, dim): super().__init__(); self.scale,self.gamma,self._gamma_dtype_cache = dim**0.5, nn.Parameter(torch.ones(dim)), {}
@@ -95,6 +145,8 @@ class RMSNorm(Module):
             gamma = self._gamma_dtype_cache.get(key)
             if gamma is None: gamma = self.gamma.detach().to(device=x.device, dtype=x.dtype); self._gamma_dtype_cache.clear(); self._gamma_dtype_cache[key] = gamma
             return F.rms_norm(x, (x.shape[-1],), gamma, eps=1e-12)
+        if not self.training and FAST["rms_norm"] and x.device.type == "cpu" and x.dtype == torch.float32:
+            return F.rms_norm(x, (x.shape[-1],), self.gamma, eps=1e-12)
         return F.normalize(x, dim=-1) * self.scale * self.gamma
 class FeedForward(Module):
     def __init__(self, dim, mult=4, dropout=0.0): super().__init__(); self.net = nn.Sequential(RMSNorm(dim), nn.Linear(dim, int(dim * mult)), nn.GELU(), nn.Dropout(dropout), nn.Linear(int(dim * mult), dim), nn.Dropout(dropout))

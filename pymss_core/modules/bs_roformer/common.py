@@ -30,6 +30,7 @@ class RotaryEmbedding(nn.Module):
     def clear_runtime_cache(self):
         self.cache.clear()
         getattr(self, "_pymss_cos_sin_cache", {}).clear()
+        getattr(self, "_pymss_cos_sin_il_cache", {}).clear()
     def _apply(self, fn, recurse=True):
         # Keep inverse frequencies precise when the surrounding network is cast.
         # Detach before super(): it may replace the Parameter storage in place.

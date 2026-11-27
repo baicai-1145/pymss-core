@@ -1,0 +1,647 @@
+"""Mechanism-named BS-RoFormer architecture variants.
+
+Each variant modifies the dual-path (time / frequency) backbone of ``BSRoformer``
+while preserving the exact STFT / BandSplit / MaskEstimator / iSTFT interface:
+
+- ``baseline``: Stock dual-path BS-RoFormer (6 time + 6 frequency transformers).
+- ``conv_time``: Replaces all 6 time-axis transformers with gated depthwise
+  temporal convolutions (k=31, dilation=(1,)).
+- ``conv_time_d8``: Multi-scale dilated temporal convolutions (dilations=(1, 8))
+  with gate dropout.
+- ``conv_time_d16``: Multi-scale dilated temporal convolutions
+  (dilations=(1, 4, 16)) with gate dropout.
+- ``pool_kv``: Hybrid time axis — 4 temporal convolution layers + 2 four-frame
+  K/V-pooled temporal attention layers (layers 0 and 4); frequency axis unchanged.
+- ``static_stride`` (BS-BandMixFormer-PKV): ``pool_kv`` time axis + static
+  per-head band mixing on frequency layers 0–2 (full-frame FFN) + 4-frame
+  strided Q/K attention with narrow V and 4-frame block FFN on layers 3–5.
+- ``hourglass``: Per-layer temporal stride/latent-band and frequency stride
+  allocation (balanced profile).
+- ``hourglass_fast``: Aggressive per-layer stride/latent-band allocation.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import os
+import re
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from .transformer import (
+    FAST,
+    FeedForward,
+    RMSNorm,
+    apply_rotary_emb_fast,
+    cached_rotary_cos_sin,
+    npu_rope,
+    rotate_qk_fast_bnhd,
+)
+
+DEFAULT_BANDS = 62
+STATIC_STRIDE_STATIC_LAYERS = 3
+STATIC_STRIDE_FRAME_STRIDE = 4
+STATIC_STRIDE_V_WIDTH = 128
+POOL_KV_ATTENTION_LAYERS = (0, 4)
+
+_CONV_TIME_SPECS: dict[str, dict[str, object]] = {
+    "conv_time": {"dilations": (1,), "mult": 4, "gate_dropout": False},
+    "conv_time_d8": {"dilations": (1, 8), "mult": 4, "gate_dropout": True},
+    "conv_time_d16": {"dilations": (1, 4, 16), "mult": 4, "gate_dropout": True},
+    "pool_kv": {"dilations": (1,), "mult": 4, "gate_dropout": False},
+    "static_stride": {"dilations": (1,), "mult": 4, "gate_dropout": False},
+    "hourglass": {"dilations": (1,), "mult": 4, "gate_dropout": False},
+    "hourglass_fast": {"dilations": (1,), "mult": 4, "gate_dropout": False},
+}
+
+HOURGLASS_PROFILES: dict[str, dict[str, object]] = {
+    "hourglass": {
+        "time_cfg": (
+            ("pkv", 4, 4, 16),
+            ("conv", 1, 31, DEFAULT_BANDS),
+            ("conv", 2, 15, 32),
+            ("conv", 4, 9, 32),
+            ("pkv", 2, 4, DEFAULT_BANDS),
+            ("conv", 2, 15, 32),
+        ),
+        "freq_attn_stride": (4, 4, 2, 4, 4, 2),
+        "freq_ffn_stride": (1, 2, 4, 4, 4, 4),
+        "v_width": STATIC_STRIDE_V_WIDTH,
+    },
+    "hourglass_fast": {
+        "time_cfg": (
+            ("pkv", 4, 4, 16),
+            ("conv", 1, 31, DEFAULT_BANDS),
+            ("conv", 2, 15, 32),
+            ("conv", 4, 9, 32),
+            ("pkv", 2, 4, DEFAULT_BANDS),
+            ("conv", 4, 9, 32),
+        ),
+        "freq_attn_stride": (4, 4, 4, 4, 4, 4),
+        "freq_ffn_stride": (1, 4, 4, 4, 4, 4),
+        "v_width": STATIC_STRIDE_V_WIDTH,
+    },
+}
+
+ROFORMER_VARIANTS = frozenset({"baseline", *_CONV_TIME_SPECS.keys()})
+
+_VARIANT_DISPLAY_ALIASES: dict[str, str] = {
+    "baseline": "baseline",
+    "convtime": "conv_time",
+    "conv_time": "conv_time",
+    "convtimed8": "conv_time_d8",
+    "conv_time_d8": "conv_time_d8",
+    "convtimed16": "conv_time_d16",
+    "conv_time_d16": "conv_time_d16",
+    "poolkv": "pool_kv",
+    "pool_kv": "pool_kv",
+    "staticstride": "static_stride",
+    "static_stride": "static_stride",
+    "bsbandmixformerpkv": "static_stride",
+    "bs_bandmixformer_pkv": "static_stride",
+    "hourglass": "hourglass",
+    "hourglassfast": "hourglass_fast",
+    "hourglass_fast": "hourglass_fast",
+}
+
+
+def normalize_roformer_variant(variant: str | None) -> str:
+    """Normalize a mechanism-based variant name to its canonical snake_case key."""
+    if variant is None:
+        return "baseline"
+    raw = str(variant).strip()
+    if not raw:
+        return "baseline"
+    key = re.sub(r"[-\s]+", "_", raw).lower()
+    if key in _VARIANT_DISPLAY_ALIASES:
+        return _VARIANT_DISPLAY_ALIASES[key]
+    compact = key.replace("_", "")
+    if compact in _VARIANT_DISPLAY_ALIASES:
+        return _VARIANT_DISPLAY_ALIASES[compact]
+    raise ValueError(
+        f"Unsupported BS-RoFormer variant {variant!r}; expected one of: {', '.join(sorted(ROFORMER_VARIANTS))}"
+    )
+
+
+_EXPAND_INDEX_CACHE: dict[tuple[int, int, str, int | None], torch.Tensor] = {}
+_CENTERS_CACHE: dict[tuple[int, int, str, int | None], torch.Tensor] = {}
+
+
+def _conv_forward(conv: nn.Conv1d, x: torch.Tensor) -> torch.Tensor:
+    """Depthwise Conv1d on ``(N, C, T)`` using 2-D channels_last on CPU fp32 when enabled."""
+    if x.device.type != "cpu" or not FAST.get("conv2d_cl", True) or conv.groups != conv.in_channels:
+        return conv(x)
+    y = F.conv2d(
+        x.unsqueeze(2).contiguous(memory_format=torch.channels_last),
+        conv.weight.unsqueeze(2),
+        conv.bias,
+        padding=(0, conv.padding[0]),
+        dilation=(1, conv.dilation[0]),
+        groups=conv.groups,
+    )
+    return y.squeeze(2)
+
+
+def block_mean(x: torch.Tensor, stride: int) -> torch.Tensor:
+    """Mean over successive ``stride``-frame blocks along dim 1; partial trailing blocks repeat the last frame."""
+    if stride <= 1:
+        return x
+    frames = x.shape[1]
+    blocks = -(-frames // stride)
+    if blocks * stride != frames:
+        x = torch.cat([x, x[:, -1:].expand(x.shape[0], blocks * stride - frames, *x.shape[2:])], 1)
+    # Multiply by reciprocal instead of .mean() to avoid fp32 ReduceMean+RealDiv on Ascend NPU.
+    return x.reshape(x.shape[0], blocks, stride, *x.shape[2:]).sum(2) * (1.0 / stride)
+
+
+def expand_blocks(out: torch.Tensor, stride: int, frames: int) -> torch.Tensor:
+    """Broadcast block-rate tensor ``out`` back to ``frames`` via a single ``index_select`` gather."""
+    if stride <= 1:
+        return out
+    key = (frames, stride, out.device.type, out.device.index)
+    idx = _EXPAND_INDEX_CACHE.get(key)
+    if idx is None or idx.device != out.device:
+        idx = torch.arange(frames, device=out.device) // stride
+        if len(_EXPAND_INDEX_CACHE) > 32:
+            _EXPAND_INDEX_CACHE.clear()
+        _EXPAND_INDEX_CACHE[key] = idx
+    return out.index_select(1, idx)
+
+
+def _block_centers(frames: int, stride: int, device: torch.device) -> torch.Tensor:
+    key = (frames, stride, device.type, device.index)
+    cached = _CENTERS_CACHE.get(key)
+    if cached is None or cached.device != device:
+        starts = torch.arange(0, frames, stride, device=device)
+        cached = starts + ((frames - starts).clamp(max=stride) - 1) // 2
+        if len(_CENTERS_CACHE) > 32:
+            _CENTERS_CACHE.clear()
+        _CENTERS_CACHE[key] = cached
+    return cached
+
+
+class TemporalConvBlock(nn.Module):
+    """Gated multi-scale depthwise temporal convolution block (SwiGLU gate + parallel DWConv1d)."""
+
+    def __init__(self, dim: int, mult: int = 4, dilations: tuple[int, ...] = (1,), k: int = 31, dropout: float = 0.0, gate_dropout: bool = False):
+        super().__init__()
+        h = dim * mult // 2
+        self.proj_in = nn.Linear(dim, h * 2)
+        self.convs = nn.ModuleList(
+            nn.Conv1d(h, h, k, padding=(k // 2) * d, dilation=d, groups=h) for d in dilations
+        )
+        self.proj_out = nn.Linear(h, dim)
+        self.drop = nn.Dropout(dropout)
+        self.gate_drop = nn.Dropout(dropout) if gate_dropout else nn.Identity()
+        self.dilations = tuple(dilations)
+        self.k = k
+        self.mult = mult
+        self.swiglu = True
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, f, d)
+        b, t, f, d = x.shape
+        u, v = self.proj_in(x).chunk(2, dim=-1)
+        g = self.gate_drop(u * F.silu(v))
+        hid = g.shape[-1]
+        gc = g.permute(0, 2, 1, 3).reshape(b * f, t, hid).transpose(1, 2)  # (b*f, hid, t)
+        h = sum(_conv_forward(c, gc) for c in self.convs)  # (b*f, hid, t)
+        o = torch.matmul(self.proj_out.weight, h) + self.proj_out.bias[:, None]  # (b*f, d, t)
+        return self.drop(o.reshape(b, f, d, t).permute(0, 3, 1, 2).contiguous())
+
+
+class PooledKVAttention(nn.Module):
+    """Temporal attention with framewise queries and ``stride``-frame K/V pooling."""
+
+    def __init__(self, dim: int, rotary: nn.Module, dropout: float, head_dim: int = 64, heads: int = 2, stride: int = 4):
+        super().__init__()
+        self.heads, self.head_dim, self.stride = heads, head_dim, stride
+        width = heads * head_dim
+        self.query = nn.Linear(dim, width)
+        self.key_value = nn.Linear(dim, 2 * width)
+        self.gates = nn.Linear(dim, heads)
+        self.output = nn.Linear(width, dim)
+        self.rotary = rotary
+        self.dropout = dropout
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, f, d)
+        batch, frames, bands, dim = x.shape
+        x = x.transpose(1, 2).reshape(batch * bands, frames, dim)
+        stride = self.stride
+        pooled = F.avg_pool1d(x.transpose(1, 2), stride, stride, ceil_mode=True).transpose(1, 2)
+        query = self.query(x).unflatten(-1, (self.heads, self.head_dim))
+        key, value = self.key_value(pooled).unflatten(-1, (2, self.heads, self.head_dim)).unbind(-3)
+
+        centers = _block_centers(frames, stride, x.device)
+        q_rot = npu_rope(self.rotary, query, frames)
+        if q_rot is not None:
+            query = q_rot.transpose(1, 2)
+            key = npu_rope(self.rotary, key, frames, centers).transpose(1, 2)
+        else:
+            cos, sin = cached_rotary_cos_sin(self.rotary, frames, query.device, query.dtype)
+            query = apply_rotary_emb_fast(cos, sin, query).transpose(1, 2)
+            key = apply_rotary_emb_fast(cos.index_select(1, centers), sin.index_select(1, centers), key).transpose(1, 2)
+        value = value.transpose(1, 2).contiguous()
+        out = F.scaled_dot_product_attention(query, key, value, dropout_p=self.dropout if self.training else 0.0)
+        out = out.transpose(1, 2) * self.gates(x).sigmoid().unsqueeze(-1)
+        return self.output(out.flatten(-2)).reshape(batch, bands, frames, dim).transpose(1, 2).contiguous()
+
+
+class StaticBandMixer(nn.Module):
+    """Content-independent per-head static band mixing matrix with input-dependent output gating."""
+
+    def __init__(self, dim: int, heads: int, dropout: float = 0.0, norm: nn.Module | None = None, num_bands: int = DEFAULT_BANDS):
+        super().__init__()
+        self.heads = heads
+        self.norm = RMSNorm(dim) if norm is None else norm
+        self.to_v = nn.Linear(dim, dim, bias=False)
+        self.weight = nn.Parameter(
+            torch.eye(num_bands).repeat(heads, 1, 1) + torch.randn(heads, num_bands, num_bands) / math.sqrt(2 * num_bands)
+        )
+        self.to_gates = nn.Linear(dim, heads)
+        self.to_out = nn.Sequential(nn.Linear(dim, dim, bias=False), nn.Dropout(dropout))
+        self.drop = nn.Dropout(dropout)
+
+    def set_cuda_attention_backend(self, backend=None):
+        pass
+
+    def set_mps_attention_backend(self, backend=None, min_tokens=128):
+        pass
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # (..., band, dim)
+        y = self.norm(x)
+        h, bands, dim = self.heads, y.shape[-2], y.shape[-1]
+        c = dim // h
+        lead = y.shape[:-2]
+        flat = math.prod(lead) if lead else 1
+        v = self.to_v(y).reshape(flat, bands, h, c).permute(2, 1, 0, 3).reshape(h, bands, flat * c)
+        z = torch.bmm(self.weight, v).reshape(h, bands, flat, c).permute(2, 1, 0, 3)
+        if self.training and self.drop.p:
+            z = self.drop(z)
+        z = z * self.to_gates(y).reshape(flat, bands, h).sigmoid().unsqueeze(-1)
+        return self.to_out(z.reshape(*lead, bands, h * c))
+
+
+class SlowBandAttention(nn.Module):
+    """Per-band dynamic attention with block-pooled Q/K routing and full-frame narrow V."""
+
+    def __init__(self, dim: int, heads: int, dim_head: int, v_width: int, stride: int, dropout: float = 0.0, rotary_embed: nn.Module | None = None, norm: nn.Module | None = None):
+        super().__init__()
+        self.heads = heads
+        self.dim_head = dim_head
+        self.v_dim = v_width // heads
+        self.stride = stride
+        self.rotary_embed = rotary_embed
+        self.dropout = dropout
+        self.norm = RMSNorm(dim) if norm is None else norm
+        self.to_qk = nn.Linear(dim, 2 * heads * dim_head, bias=False)
+        self.to_v = nn.Linear(dim, v_width, bias=False)
+        self.to_gates = nn.Linear(dim, heads)
+        self.to_out = nn.Sequential(nn.Linear(v_width, dim, bias=False), nn.Dropout(dropout))
+
+    def set_cuda_attention_backend(self, backend=None):
+        pass
+
+    def set_mps_attention_backend(self, backend=None, min_tokens=128):
+        pass
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, band, dim)
+        b, t, f, _ = x.shape
+        h, dh, dv, s = self.heads, self.dim_head, self.v_dim, self.stride
+        y = self.norm(x)
+        pooled = self.norm(block_mean(x, s))
+        q, k = self.to_qk(pooled).view(b, pooled.shape[1], f, 2, h, dh).unbind(3)
+        if self.rotary_embed is not None:
+            q, k = rotate_qk_fast_bnhd(self.rotary_embed, q.flatten(0, 1), k.flatten(0, 1))
+        q = q.view(b, -1, f, h, dh).permute(0, 3, 1, 2, 4)
+        k = k.view(b, -1, f, h, dh).permute(0, 3, 1, 2, 4)
+        a = torch.softmax(q @ k.transpose(-1, -2) * (dh ** -0.5), -1)
+        if self.training and self.dropout:
+            a = F.dropout(a, self.dropout)
+        v = self.to_v(y).view(b, t, f, h, dv).permute(0, 3, 1, 2, 4)
+        blocks = a.shape[2]
+        if blocks * s != t:
+            v = torch.cat([v, v[:, :, -1:].expand(-1, -1, blocks * s - t, -1, -1)], 2)
+        if FAST["band_bmm"]:
+            vb = v.reshape(b, h, blocks, s, f, dv).permute(3, 0, 1, 2, 4, 5).reshape(s, b * h * blocks, f, dv)
+            ab = a.reshape(b * h * blocks, f, f)
+            out = torch.stack([torch.bmm(ab, vb[i]) for i in range(s)], 0)
+            out = out.reshape(s, b, h, blocks, f, dv).permute(1, 2, 3, 0, 4, 5).flatten(2, 3)[:, :, :t]
+        else:
+            out = (a.unsqueeze(3) @ v.reshape(b, h, blocks, s, f, dv)).flatten(2, 3)[:, :, :t]
+        out = out.permute(0, 2, 3, 1, 4) * self.to_gates(y).sigmoid().unsqueeze(-1)
+        return self.to_out(out.flatten(-2))
+
+
+class BlockFeedForward(nn.Module):
+    """FeedForward evaluated on block-mean tokens and broadcast back to full frame rate."""
+
+    def __init__(self, feedforward: FeedForward, stride: int):
+        super().__init__()
+        self.net = feedforward.net
+        self.stride = stride
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, band, dim)
+        out = self.net(block_mean(x, self.stride))
+        return expand_blocks(out, self.stride, x.shape[1])
+
+
+class StridedLatentTemporalConv(nn.Module):
+    """TemporalConvBlock running at block-pooled frame rate ``stride`` and optional ``bands_r`` latent bands."""
+
+    def __init__(
+        self,
+        dim: int,
+        stride: int = 2,
+        k: int = 15,
+        bands_r: int = 32,
+        num_bands: int = DEFAULT_BANDS,
+        mult: int = 4,
+        dilations: tuple[int, ...] = (1,),
+        dropout: float = 0.0,
+        gate_dropout: bool = False,
+    ):
+        super().__init__()
+        self.stride = stride
+        self.k = k
+        self.bands_r = bands_r
+        self.msc = TemporalConvBlock(dim=dim, mult=mult, dilations=dilations, k=k, dropout=dropout, gate_dropout=gate_dropout)
+        if bands_r < num_bands:
+            q = torch.empty(bands_r, num_bands)
+            nn.init.orthogonal_(q)
+            self.band_down = nn.Parameter(q.clone())
+            self.band_up = nn.Parameter(q.T.contiguous())
+        else:
+            self.band_down = None
+            self.band_up = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, band, dim)
+        t = x.shape[1]
+        z = block_mean(x, self.stride) if self.stride > 1 else x
+        if self.band_down is not None:
+            z = torch.matmul(self.band_down, z)
+        z = self.msc(z)
+        if self.band_up is not None:
+            z = torch.matmul(self.band_up, z)
+        if self.stride > 1:
+            z = expand_blocks(z, self.stride, t)
+        return z
+
+
+class StridedPooledKVAttention(nn.Module):
+    """Temporal attention with query stride ``q_stride``, K/V stride ``kv_stride``, and optional ``bands_r`` latent bands."""
+
+    def __init__(self, dim: int, rotary: nn.Module, dropout: float, q_stride: int = 2, kv_stride: int = 4, bands_r: int = DEFAULT_BANDS, num_bands: int = DEFAULT_BANDS, head_dim: int = 64, heads: int = 2):
+        super().__init__()
+        width = heads * head_dim
+        self.heads, self.head_dim = heads, head_dim
+        self.q_stride = q_stride
+        self.kv_stride = kv_stride
+        self.bands_r = bands_r
+        self.query = nn.Linear(dim, width)
+        self.key_value = nn.Linear(dim, 2 * width)
+        self.gates = nn.Linear(dim, self.heads)
+        self.output = nn.Linear(width, dim)
+        self.rotary = rotary
+        self.dropout = dropout
+        if bands_r < num_bands:
+            q = torch.empty(bands_r, num_bands)
+            nn.init.orthogonal_(q)
+            self.band_down = nn.Parameter(q.clone())
+            self.band_up = nn.Parameter(q.T.contiguous())
+        else:
+            self.band_down = None
+            self.band_up = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, band, dim)
+        b, frames, bands, dim = x.shape
+        qs, kvs = self.q_stride, self.kv_stride
+        xq = block_mean(x, qs) if qs > 1 else x
+        if self.band_down is not None:
+            xq = torch.matmul(self.band_down, xq)
+        if kvs == qs:
+            xkv = xq
+        else:
+            xkv = block_mean(x, kvs)
+            if self.band_down is not None:
+                xkv = torch.matmul(self.band_down, xkv)
+        r_bands = xq.shape[2]
+        tq, tkv = xq.shape[1], xkv.shape[1]
+        xq_f = xq.transpose(1, 2).reshape(b * r_bands, tq, dim)
+        xkv_f = xkv.transpose(1, 2).reshape(b * r_bands, tkv, dim)
+
+        query = self.query(xq_f).unflatten(-1, (self.heads, self.head_dim))
+        key, value = self.key_value(xkv_f).unflatten(-1, (2, self.heads, self.head_dim)).unbind(-3)
+
+        q_pos = _block_centers(frames, qs, x.device)
+        kv_pos = q_pos if kvs == qs else _block_centers(frames, kvs, x.device)
+        q_rot = npu_rope(self.rotary, query, frames, q_pos)
+        if q_rot is not None:
+            query = q_rot.transpose(1, 2)
+            key = npu_rope(self.rotary, key, frames, kv_pos).transpose(1, 2)
+        else:
+            cos, sin = cached_rotary_cos_sin(self.rotary, frames, query.device, query.dtype)
+            query = apply_rotary_emb_fast(cos.index_select(1, q_pos), sin.index_select(1, q_pos), query).transpose(1, 2)
+            key = apply_rotary_emb_fast(cos.index_select(1, kv_pos), sin.index_select(1, kv_pos), key).transpose(1, 2)
+        value = value.transpose(1, 2).contiguous()
+
+        out = F.scaled_dot_product_attention(query, key, value, dropout_p=self.dropout if self.training else 0.0)
+        out = out.transpose(1, 2) * self.gates(xq_f).sigmoid().unsqueeze(-1)
+        out = self.output(out.flatten(-2)).reshape(b, r_bands, tq, dim).transpose(1, 2).contiguous()
+        if self.band_up is not None:
+            out = torch.matmul(self.band_up, out)
+        if qs > 1:
+            out = expand_blocks(out, qs, frames)
+        return out
+
+
+class BlockStaticBandMixer(nn.Module):
+    """StaticBandMixer evaluated once per ``stride``-frame block and broadcast back."""
+
+    def __init__(self, dim: int, heads: int, stride: int, dropout: float = 0.0, norm: nn.Module | None = None, num_bands: int = DEFAULT_BANDS):
+        super().__init__()
+        self.mixer = StaticBandMixer(dim, heads, dropout=dropout, norm=norm, num_bands=num_bands)
+        self.stride = stride
+
+    def set_cuda_attention_backend(self, backend=None):
+        pass
+
+    def set_mps_attention_backend(self, backend=None, min_tokens=128):
+        pass
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, band, dim)
+        if self.stride <= 1:
+            return self.mixer(x)
+        out = self.mixer(block_mean(x, self.stride))
+        return expand_blocks(out, self.stride, x.shape[1])
+
+
+class BlockSlowBandAttention(nn.Module):
+    """Band-axis attention evaluated once per ``stride``-frame block (Q/K/V/gates/out all at block rate)."""
+
+    def __init__(self, dim: int, heads: int, dim_head: int, v_width: int, stride: int, dropout: float = 0.0, rotary_embed: nn.Module | None = None, norm: nn.Module | None = None):
+        super().__init__()
+        self.heads = heads
+        self.dim_head = dim_head
+        self.v_dim = v_width // heads
+        self.stride = stride
+        self.rotary_embed = rotary_embed
+        self.dropout = dropout
+        self.norm = RMSNorm(dim) if norm is None else norm
+        self.to_qk = nn.Linear(dim, 2 * heads * dim_head, bias=False)
+        self.to_v = nn.Linear(dim, v_width, bias=False)
+        self.to_gates = nn.Linear(dim, heads)
+        self.to_out = nn.Sequential(nn.Linear(v_width, dim, bias=False), nn.Dropout(dropout))
+
+    def set_cuda_attention_backend(self, backend=None):
+        pass
+
+    def set_mps_attention_backend(self, backend=None, min_tokens=128):
+        pass
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, band, dim)
+        b, t, f, _ = x.shape
+        h, dh, dv, s = self.heads, self.dim_head, self.v_dim, self.stride
+        xp = block_mean(x, s) if s > 1 else x
+        y = self.norm(xp)
+        blocks = y.shape[1]
+        bt = b * blocks
+        q, k = self.to_qk(y).view(bt, f, 2, h, dh).unbind(2)
+        if self.rotary_embed is not None:
+            q, k = rotate_qk_fast_bnhd(self.rotary_embed, q, k)
+        q, k = q.transpose(1, 2), k.transpose(1, 2)
+        v = self.to_v(y).view(bt, f, h, dv).transpose(1, 2)
+        gates = self.to_gates(y.reshape(bt, f, -1)).sigmoid().unsqueeze(-1)
+        a = torch.softmax(q @ k.transpose(-1, -2) * (dh ** -0.5), -1)
+        if self.training and self.dropout:
+            a = F.dropout(a, self.dropout)
+        attn = (a @ v).transpose(1, 2)
+        out = attn * gates
+        out = self.to_out(out.flatten(-2)).view(b, blocks, f, -1)
+        return expand_blocks(out, s, t)
+
+
+def apply_roformer_variant(
+    model: nn.Module,
+    variant: str,
+    *,
+    dim: int,
+    heads: int,
+    dim_head: int,
+    attn_dropout: float,
+    ff_dropout: float,
+) -> nn.Module:
+    """Rewire a freshly constructed ``BSRoformer`` into the requested mechanism variant."""
+    canonical = normalize_roformer_variant(variant)
+    model.variant = canonical
+    if canonical == "baseline":
+        model.freq_4d = False
+        return model
+
+    depth = len(model.layers)
+    num_bands = len(model.band_split.to_features)
+    if depth != 6 or model.skip_connection:
+        raise ValueError(f"BS-RoFormer variant {canonical!r} requires depth=6 and skip_connection=False (got depth={depth}, skip_connection={model.skip_connection})")
+
+    spec = _CONV_TIME_SPECS[canonical]
+    for layer in model.layers:
+        layer[0] = nn.Identity()
+
+    with torch.random.fork_rng(devices=[]):
+        conv_template = TemporalConvBlock(
+            dim=dim,
+            mult=int(spec["mult"]),
+            dilations=tuple(spec["dilations"]),
+            k=31,
+            dropout=ff_dropout,
+            gate_dropout=bool(spec["gate_dropout"]),
+        )
+    model.convs = nn.ModuleList(copy.deepcopy(conv_template) for _ in range(depth))
+    model.temporal_norms = nn.ModuleList(RMSNorm(dim) for _ in range(depth))
+    model.freq_4d = False
+
+    rotary = model.layers[0][1].layers[0][0].rotary_embed
+
+    if canonical in ("pool_kv", "static_stride"):
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(6204)
+            for i in POOL_KV_ATTENTION_LAYERS:
+                model.convs[i] = PooledKVAttention(dim, rotary, attn_dropout, head_dim=dim_head)
+
+    if canonical == "static_stride":
+        with torch.random.fork_rng(devices=[]):
+            for i, (_, frequency) in enumerate(model.layers):
+                attention, feedforward = frequency.layers[0]
+                torch.manual_seed(6300 + i)
+                if i < STATIC_STRIDE_STATIC_LAYERS:
+                    frequency.layers[0][0] = StaticBandMixer(
+                        dim, attention.heads, attn_dropout, norm=attention.norm, num_bands=num_bands
+                    )
+                else:
+                    frequency.layers[0][0] = SlowBandAttention(
+                        dim,
+                        attention.heads,
+                        dim_head,
+                        STATIC_STRIDE_V_WIDTH,
+                        STATIC_STRIDE_FRAME_STRIDE,
+                        attn_dropout,
+                        attention.rotary_embed,
+                        norm=attention.norm,
+                    )
+                    frequency.layers[0][1] = BlockFeedForward(feedforward, STATIC_STRIDE_FRAME_STRIDE)
+        model.freq_4d = True
+
+    elif canonical in HOURGLASS_PROFILES:
+        prof = HOURGLASS_PROFILES[canonical]
+        with torch.random.fork_rng(devices=[]):
+            for i, tspec in enumerate(prof["time_cfg"]):
+                torch.manual_seed(6400 + i)
+                kind = tspec[0]
+                if kind == "pkv":
+                    _, qs, kvs, r = tspec
+                    r_eff = min(r, num_bands)
+                    model.convs[i] = StridedPooledKVAttention(
+                        dim, rotary, attn_dropout, q_stride=qs, kv_stride=kvs, bands_r=r_eff, num_bands=num_bands, head_dim=dim_head
+                    )
+                elif kind == "conv":
+                    _, s, k, r = tspec
+                    r_eff = min(r, num_bands)
+                    if s == 1 and k == 31 and r_eff == num_bands:
+                        continue
+                    model.convs[i] = StridedLatentTemporalConv(
+                        dim,
+                        stride=s,
+                        k=k,
+                        bands_r=r_eff,
+                        num_bands=num_bands,
+                        mult=4,
+                        dilations=(1,),
+                        dropout=ff_dropout,
+                    )
+            for i, (_, frequency) in enumerate(model.layers):
+                attention, feedforward = frequency.layers[0]
+                torch.manual_seed(6450 + i)
+                as_ = prof["freq_attn_stride"][i]
+                fs_ = prof["freq_ffn_stride"][i]
+                if i < STATIC_STRIDE_STATIC_LAYERS:
+                    frequency.layers[0][0] = BlockStaticBandMixer(
+                        dim, attention.heads, as_, attn_dropout, norm=attention.norm, num_bands=num_bands
+                    )
+                else:
+                    frequency.layers[0][0] = BlockSlowBandAttention(
+                        dim,
+                        attention.heads,
+                        dim_head,
+                        int(prof["v_width"]),
+                        as_,
+                        attn_dropout,
+                        attention.rotary_embed,
+                        norm=attention.norm,
+                    )
+                if fs_ > 1:
+                    frequency.layers[0][1] = BlockFeedForward(feedforward, fs_)
+        model.freq_4d = True
+
+    return model
