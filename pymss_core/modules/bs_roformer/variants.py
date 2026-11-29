@@ -18,6 +18,12 @@ while preserving the exact STFT / BandSplit / MaskEstimator / iSTFT interface:
 - ``hourglass``: Per-layer temporal stride/latent-band and frequency stride
   allocation (balanced profile).
 - ``hourglass_fast``: Aggressive per-layer stride/latent-band allocation.
+- ``patch_ffn``: ``pool_kv`` time axis with leaner gated temporal convolutions
+  (mult=1.5, k=31) + full-frame static band mixing on layers 0–2 + single-BMM
+  fused strided Q/K frequency attention on layers 3–5 + lossless temporal-patched
+  ``PatchSwiGLU`` FFN across all layers (strides 1, 2, 2, 4, 4, 4).
+- ``patch_ffn_fast``: Leaner ``patch_ffn`` profile with narrower conv/FFN/slow-attn
+  widths for higher speedup at the same model ``dim``.
 """
 
 from __future__ import annotations
@@ -55,6 +61,25 @@ _CONV_TIME_SPECS: dict[str, dict[str, object]] = {
     "static_stride": {"dilations": (1,), "mult": 4, "gate_dropout": False},
     "hourglass": {"dilations": (1,), "mult": 4, "gate_dropout": False},
     "hourglass_fast": {"dilations": (1,), "mult": 4, "gate_dropout": False},
+    "patch_ffn": {"dilations": (1,), "mult": 1.5, "gate_dropout": False},
+    "patch_ffn_fast": {"dilations": (1,), "mult": 1.25, "gate_dropout": False},
+}
+
+PATCH_FFN_PROFILES: dict[str, dict[str, object]] = {
+    "patch_ffn": {
+        "static_layers": STATIC_STRIDE_STATIC_LAYERS,
+        "slow_head_ratio": 0.75,
+        "slow_stride": STATIC_STRIDE_FRAME_STRIDE,
+        "ffn_strides": (1, 2, 2, 4, 4, 4),
+        "ffn_ratios": (7 / 6, 1.0, 1.0, 1.0, 1.0, 1.0),
+    },
+    "patch_ffn_fast": {
+        "static_layers": STATIC_STRIDE_STATIC_LAYERS,
+        "slow_head_ratio": 0.5,
+        "slow_stride": STATIC_STRIDE_FRAME_STRIDE,
+        "ffn_strides": (1, 2, 2, 4, 4, 4),
+        "ffn_ratios": (1.0, 0.75, 0.75, 0.75, 0.75, 0.75),
+    },
 }
 
 HOURGLASS_PROFILES: dict[str, dict[str, object]] = {
@@ -105,6 +130,10 @@ _VARIANT_DISPLAY_ALIASES: dict[str, str] = {
     "hourglass": "hourglass",
     "hourglassfast": "hourglass_fast",
     "hourglass_fast": "hourglass_fast",
+    "patchffn": "patch_ffn",
+    "patch_ffn": "patch_ffn",
+    "patchffnfast": "patch_ffn_fast",
+    "patch_ffn_fast": "patch_ffn_fast",
 }
 
 
@@ -186,9 +215,10 @@ def _block_centers(frames: int, stride: int, device: torch.device) -> torch.Tens
 class TemporalConvBlock(nn.Module):
     """Gated multi-scale depthwise temporal convolution block (SwiGLU gate + parallel DWConv1d)."""
 
-    def __init__(self, dim: int, mult: int = 4, dilations: tuple[int, ...] = (1,), k: int = 31, dropout: float = 0.0, gate_dropout: bool = False):
+    def __init__(self, dim: int, mult: float = 4, dilations: tuple[int, ...] = (1,), k: int = 31, dropout: float = 0.0, gate_dropout: bool = False):
         super().__init__()
-        h = dim * mult // 2
+        raw_h = int(round(dim * mult / 2))
+        h = max(1, int(round(raw_h / 16) * 16) if dim >= 32 and mult != int(mult) else raw_h)
         self.proj_in = nn.Linear(dim, h * 2)
         self.convs = nn.ModuleList(
             nn.Conv1d(h, h, k, padding=(k // 2) * d, dilation=d, groups=h) for d in dilations
@@ -325,10 +355,11 @@ class SlowBandAttention(nn.Module):
         if blocks * s != t:
             v = torch.cat([v, v[:, :, -1:].expand(-1, -1, blocks * s - t, -1, -1)], 2)
         if FAST["band_bmm"]:
-            vb = v.reshape(b, h, blocks, s, f, dv).permute(3, 0, 1, 2, 4, 5).reshape(s, b * h * blocks, f, dv)
+            # Fold stride `s` alongside `dv` so ONE batched matmul computes all `s` frames simultaneously
+            # (bitwise equivalent to s separate bmms, with 4x fewer kernel launches and attention-matrix reads).
+            vf = v.reshape(b, h, blocks, s, f, dv).permute(0, 1, 2, 4, 3, 5).reshape(b * h * blocks, f, s * dv)
             ab = a.reshape(b * h * blocks, f, f)
-            out = torch.stack([torch.bmm(ab, vb[i]) for i in range(s)], 0)
-            out = out.reshape(s, b, h, blocks, f, dv).permute(1, 2, 3, 0, 4, 5).flatten(2, 3)[:, :, :t]
+            out = torch.bmm(ab, vf).reshape(b, h, blocks, f, s, dv).permute(0, 1, 2, 4, 3, 5).flatten(2, 3)[:, :, :t]
         else:
             out = (a.unsqueeze(3) @ v.reshape(b, h, blocks, s, f, dv)).flatten(2, 3)[:, :, :t]
         out = out.permute(0, 2, 3, 1, 4) * self.to_gates(y).sigmoid().unsqueeze(-1)
@@ -346,6 +377,44 @@ class BlockFeedForward(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, band, dim)
         out = self.net(block_mean(x, self.stride))
         return expand_blocks(out, self.stride, x.shape[1])
+
+
+def _patch_ffn_hidden(dim: int, ratio: float) -> int:
+    raw = max(1, int(round(dim * ratio)))
+    return max(16, int(round(raw / 16) * 16)) if dim >= 32 else raw
+
+
+class PatchSwiGLU(nn.Module):
+    """Lossless temporal-patched SwiGLU FFN: packs ``stride`` frames into channels instead of avg_pool+broadcast."""
+
+    def __init__(self, dim: int, stride: int = 1, hidden: int | None = None, dropout: float = 0.0):
+        super().__init__()
+        self.dim = dim
+        self.stride = int(stride)
+        self.hidden = int(hidden if hidden is not None else dim)
+        self.norm = RMSNorm(dim)
+        width = dim * self.stride
+        self.w12 = nn.Linear(width, self.hidden * 2, bias=False)
+        self.w3 = nn.Linear(self.hidden, width, bias=False)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, band, dim)
+        y = self.norm(x)
+        if self.stride == 1:
+            u, v = self.w12(y).chunk(2, dim=-1)
+            return self.drop(self.w3(F.silu(u) * v))
+        b, t, f, d = y.shape
+        s = self.stride
+        pad_t = (-t) % s
+        if pad_t:
+            y = F.pad(y, (0, 0, 0, 0, 0, pad_t))
+        tp = y.shape[1]
+        tb = tp // s
+        packed = y.view(b, tb, s, f, d).transpose(2, 3).reshape(b, tb, f, s * d)
+        u, v = self.w12(packed).chunk(2, dim=-1)
+        out = self.drop(self.w3(F.silu(u) * v))
+        out = out.view(b, tb, f, s, d).transpose(2, 3).reshape(b, tp, f, d)
+        return out[:, :t] if pad_t else out
 
 
 class StridedLatentTemporalConv(nn.Module):
@@ -552,7 +621,7 @@ def apply_roformer_variant(
     with torch.random.fork_rng(devices=[]):
         conv_template = TemporalConvBlock(
             dim=dim,
-            mult=int(spec["mult"]),
+            mult=float(spec["mult"]),
             dilations=tuple(spec["dilations"]),
             k=31,
             dropout=ff_dropout,
@@ -564,11 +633,12 @@ def apply_roformer_variant(
 
     rotary = model.layers[0][1].layers[0][0].rotary_embed
 
-    if canonical in ("pool_kv", "static_stride"):
+    if canonical in ("pool_kv", "static_stride", *PATCH_FFN_PROFILES.keys()):
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(6204)
+            pkv_heads = min(2, heads)
             for i in POOL_KV_ATTENTION_LAYERS:
-                model.convs[i] = PooledKVAttention(dim, rotary, attn_dropout, head_dim=dim_head)
+                model.convs[i] = PooledKVAttention(dim, rotary, attn_dropout, head_dim=dim_head, heads=pkv_heads)
 
     if canonical == "static_stride":
         with torch.random.fork_rng(devices=[]):
@@ -591,6 +661,42 @@ def apply_roformer_variant(
                         norm=attention.norm,
                     )
                     frequency.layers[0][1] = BlockFeedForward(feedforward, STATIC_STRIDE_FRAME_STRIDE)
+        model.freq_4d = True
+
+    elif canonical in PATCH_FFN_PROFILES:
+        prof = PATCH_FFN_PROFILES[canonical]
+        static_layers = int(prof["static_layers"])
+        slow_heads = max(1, int(round(heads * float(prof["slow_head_ratio"]))))
+        slow_v_dim = max(1, dim_head // 4)
+        slow_v_width = slow_heads * slow_v_dim
+        slow_stride = int(prof["slow_stride"])
+        ffn_strides = tuple(prof["ffn_strides"])
+        ffn_ratios = tuple(prof["ffn_ratios"])
+        with torch.random.fork_rng(devices=[]):
+            for i, (_, frequency) in enumerate(model.layers):
+                attention, _ = frequency.layers[0]
+                torch.manual_seed(6500 + i)
+                if i < static_layers:
+                    frequency.layers[0][0] = StaticBandMixer(
+                        dim, attention.heads, attn_dropout, norm=attention.norm, num_bands=num_bands
+                    )
+                else:
+                    frequency.layers[0][0] = SlowBandAttention(
+                        dim,
+                        slow_heads,
+                        dim_head,
+                        slow_v_width,
+                        slow_stride,
+                        attn_dropout,
+                        attention.rotary_embed,
+                        norm=attention.norm,
+                    )
+                frequency.layers[0][1] = PatchSwiGLU(
+                    dim=dim,
+                    stride=ffn_strides[i],
+                    hidden=_patch_ffn_hidden(dim, ffn_ratios[i]),
+                    dropout=ff_dropout,
+                )
         model.freq_4d = True
 
     elif canonical in HOURGLASS_PROFILES:
@@ -645,3 +751,21 @@ def apply_roformer_variant(
         model.freq_4d = True
 
     return model
+
+
+def forward_roformer_variant_mask_core(model: nn.Module, stft_repr: torch.Tensor) -> torch.Tensor:
+    """Shared dual-axis forward core for BSRoformer / MelBandRoformer non-baseline variants."""
+    b, fs, t, ri = stft_repr.shape
+    features = stft_repr.permute(0, 2, 1, 3).reshape(b, t, fs * ri)
+    weights = next(model.band_split.parameters(), None)
+    if weights is not None:
+        features = features.to(dtype=weights.dtype)
+    x = model.band_split(features)
+    for i, (_, freq) in enumerate(model.layers):
+        x = model.convs[i](model.temporal_norms[i](x)) + x
+        if model.freq_4d:
+            x = freq(x)
+        else:
+            _, _, f, d = x.shape
+            x = freq(x.reshape(b * t, f, d)).reshape(b, t, f, d)
+    return model._estimate_masks(model.final_norm(x))

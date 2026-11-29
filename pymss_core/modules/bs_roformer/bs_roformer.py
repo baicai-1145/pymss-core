@@ -1,6 +1,6 @@
 from torch.nn import Module
 from .common import (DEFAULT_FREQS_PER_BANDS, MaskEstimator, RMSNorm, RoformerRuntimeMixin, forward_bandsplit_roformer, forward_roformer_mask_core, ignore_roformer_training_kwargs, init_conformer_layers, init_roformer_band_modules, init_roformer_layers, init_roformer_runtime, init_roformer_shared_bias, init_roformer_stft, mask_to_complex_shape, roformer_freqs_per_bands_with_complex, roformer_stft_freq_bins, roformer_transformer_kwargs)
-from .variants import apply_roformer_variant, normalize_roformer_variant
+from .variants import apply_roformer_variant, forward_roformer_variant_mask_core, normalize_roformer_variant
 class BSRoformer(RoformerRuntimeMixin, Module):
     # One class covers bs_roformer / bs_conformer: conformer=True swaps Transformer->Conformer layers
     # (identical layers.N.{0,1} state_dict layout, so checkpoints load either way).
@@ -37,20 +37,7 @@ class BSRoformer(RoformerRuntimeMixin, Module):
     def _forward_mask_core(self, stft_repr):
         if self.variant == "baseline":
             return forward_roformer_mask_core(self, stft_repr)
-        b, fs, t, ri = stft_repr.shape
-        features = stft_repr.permute(0, 2, 1, 3).reshape(b, t, fs * ri)
-        weights = next(self.band_split.parameters(), None)
-        if weights is not None:
-            features = features.to(dtype=weights.dtype)
-        x = self.band_split(features)
-        for i, (_, freq) in enumerate(self.layers):
-            x = self.convs[i](self.temporal_norms[i](x)) + x
-            if self.freq_4d:
-                x = freq(x)
-            else:
-                _, _, f, d = x.shape
-                x = freq(x.reshape(b * t, f, d)).reshape(b, t, f, d)
-        return mask_to_complex_shape(self._estimate_masks(self.final_norm(x)), complex_dim=2)
+        return mask_to_complex_shape(forward_roformer_variant_mask_core(self, stft_repr), complex_dim=2)
     def forward(self, raw_audio):
         if self._use_mlx_full_forward(raw_audio):
             try:

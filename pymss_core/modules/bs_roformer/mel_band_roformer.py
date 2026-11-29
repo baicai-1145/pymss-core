@@ -3,7 +3,8 @@ from torch.nn import Module
 from .._dsp import mel_filterbank
 from ...device import scatter_add_blocked
 from ...vendor_shims import scatter_add_equivalent
-from .common import (MaskEstimator, RoformerRuntimeMixin, forward_roformer_mask_core, forward_spectral_roformer, ignore_roformer_training_kwargs, init_conformer_layers, init_roformer_band_modules, init_roformer_layers, init_roformer_runtime, init_roformer_stft, roformer_stft_freq_bins, roformer_transformer_kwargs)
+from .common import (MaskEstimator, RoformerRuntimeMixin, forward_roformer_mask_core, forward_spectral_roformer, ignore_roformer_training_kwargs, init_conformer_layers, init_roformer_band_modules, init_roformer_layers, init_roformer_runtime, init_roformer_stft, mask_to_complex_shape, roformer_stft_freq_bins, roformer_transformer_kwargs)
+from .variants import apply_roformer_variant, forward_roformer_variant_mask_core, normalize_roformer_variant
 class MelBandRoformer(RoformerRuntimeMixin, Module):
     # One class covers mel_band_roformer / mel_band_conformer: conformer=True swaps Transformer->Conformer layers
     # (identical layers.N.{0,1} state_dict layout). Corner-fill differs per variant (edge0 vs 0.25*neighbor).
@@ -12,9 +13,14 @@ class MelBandRoformer(RoformerRuntimeMixin, Module):
                  stft_n_fft=2048, stft_hop_length=512, stft_win_length=2048, stft_normalized=False, stft_window_fn=None,
                  zero_dc=True, mask_estimator_depth=1, match_input_audio_length=False, mlp_expansion_factor=4,
                  mlp_hidden_layers=None, skip_connection=False, conformer=False, ff_mult=4, conv_expansion_factor=2,
-                 conv_kernel_size=31, norm_output=None, **kwargs):
+                 conv_kernel_size=31, norm_output=None, variant=None, **kwargs):
         super().__init__()
         ignore_roformer_training_kwargs(kwargs)
+        canonical_variant = normalize_roformer_variant(variant)
+        if canonical_variant != "baseline" and conformer:
+            raise ValueError("Mel-Band-RoFormer architecture variants cannot be combined with conformer")
+        self.variant = canonical_variant
+        self.freq_4d = False
         init_roformer_runtime(self, stereo, num_stems, skip_connection=skip_connection)
         transformer_kwargs = roformer_transformer_kwargs(dim=dim, heads=heads, dim_head=dim_head, attn_dropout=attn_dropout, ff_dropout=ff_dropout, flash_attn=flash_attn, norm_output=norm_output)
         if conformer: init_conformer_layers(self, depth=depth, time_conformer_depth=time_transformer_depth, freq_conformer_depth=freq_transformer_depth, dim_head=dim_head, transformer_kwargs=transformer_kwargs, ff_mult=ff_mult, conv_expansion_factor=conv_expansion_factor, conv_kernel_size=conv_kernel_size)
@@ -37,7 +43,15 @@ class MelBandRoformer(RoformerRuntimeMixin, Module):
         self.register_buffer("num_bands_per_channel_freq", num_bands_per_freq.repeat_interleave(self.audio_channels).view(1, 1, -1, 1), persistent=False)
         init_roformer_band_modules(self, dim=dim, freqs_per_bands_with_complex=tuple(2 * f * self.audio_channels for f in num_freqs_per_band.tolist()), num_stems=num_stems, mask_estimator_cls=MaskEstimator, mask_estimator_depth=mask_estimator_depth, mlp_expansion_factor=mlp_expansion_factor, mask_estimator_kwargs={"mlp_hidden_layers": mlp_hidden_layers})
         self.zero_dc, self.match_input_audio_length = zero_dc, match_input_audio_length
-    def _forward_mask_core(self, selected_stft_repr): return forward_roformer_mask_core(self, selected_stft_repr)
+        if canonical_variant != "baseline":
+            apply_roformer_variant(self, canonical_variant, dim=dim, heads=heads, dim_head=dim_head, attn_dropout=attn_dropout, ff_dropout=ff_dropout)
+    def set_mps_model_backend(self, backend=None, compute_dtype=None):
+        super().set_mps_model_backend(backend, compute_dtype)
+        if self.variant != "baseline": self.mps_model_backend = "torch"
+    def _forward_mask_core(self, selected_stft_repr):
+        if self.variant == "baseline":
+            return forward_roformer_mask_core(self, selected_stft_repr)
+        return mask_to_complex_shape(forward_roformer_variant_mask_core(self, selected_stft_repr), complex_dim=2)
     def _mask_stft_repr(self, stft_repr, context):
         x = stft_repr[:, self.freq_indices]
         self._warm_group_cache(x)
@@ -52,7 +66,9 @@ class MelBandRoformer(RoformerRuntimeMixin, Module):
             masks_summed = scatter_add_equivalent(masks, self.freq_indices, 2, f)
             masks_summed = torch.view_as_complex(masks_summed.contiguous())
         else:
-            masks = torch.view_as_complex(masks).to(dtype=stft_repr.dtype)
+            if masks.dtype == torch.bfloat16:
+                masks = masks.float()
+            masks = torch.view_as_complex(masks.contiguous()).to(dtype=stft_repr.dtype)
             scatter_indices = self.freq_indices[None, None, :, None].expand(b, s, -1, t)
             masks_summed = stft_repr.new_zeros(b, s, f, t)
             masks_summed.scatter_add_(2, scatter_indices, masks)

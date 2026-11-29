@@ -49,6 +49,10 @@ def _model(**overrides) -> BSRoformer:
         ("BS-BandMixFormer-PKV", "static_stride"),
         ("Hourglass", "hourglass"),
         ("Hourglass-Fast", "hourglass_fast"),
+        ("PatchFFN", "patch_ffn"),
+        ("patch-ffn", "patch_ffn"),
+        ("PatchFFN-Fast", "patch_ffn_fast"),
+        ("patch_ffn_fast", "patch_ffn_fast"),
     ],
 )
 def test_normalize_roformer_variant_accepts_display_names(raw, expected):
@@ -80,7 +84,7 @@ def test_variant_builds_and_forwards(variant):
 
     assert model.variant == variant
     assert hasattr(model, "convs")
-    assert model.freq_4d is (variant in {"static_stride", "hourglass", "hourglass_fast"})
+    assert model.freq_4d is (variant in {"static_stride", "hourglass", "hourglass_fast", "patch_ffn", "patch_ffn_fast"})
     assert out.shape[-1] == 2
     assert torch.isfinite(out).all()
 
@@ -146,3 +150,84 @@ def test_block_helpers_are_shape_exact():
 
     assert expand_blocks(pooled, 4, 7).shape == (2, 7, 3, 4)
     assert torch.equal(expand_blocks(pooled, 4, 7)[:, 4:], pooled[:, 1:].expand(-1, 3, -1, -1))
+
+
+def test_patch_swiglu_preserves_shape_and_per_frame_distinctness():
+    from pymss_core.modules.bs_roformer.variants import PatchSwiGLU
+
+    torch.manual_seed(0)
+    mod = PatchSwiGLU(dim=16, stride=4, hidden=16).eval()
+    x = torch.randn(2, 7, 4, 16)
+    with torch.no_grad():
+        y = mod(x)
+    assert y.shape == x.shape
+    assert torch.isfinite(y).all()
+    # Unlike BlockFeedForward broadcast, frames inside the same stride-4 block receive distinct outputs.
+    assert not torch.allclose(y[:, 0], y[:, 1])
+
+
+def test_slow_band_attention_single_bmm_matches_reference():
+    from pymss_core.modules.bs_roformer.common import RotaryEmbedding
+    from pymss_core.modules.bs_roformer.transformer import FAST
+    from pymss_core.modules.bs_roformer.variants import SlowBandAttention
+
+    torch.manual_seed(0)
+    rot = RotaryEmbedding(dim=8)
+    attn = SlowBandAttention(dim=16, heads=2, dim_head=8, v_width=4, stride=4, rotary_embed=rot).eval()
+    x = torch.randn(2, 7, 4, 16)
+    prev = FAST["band_bmm"]
+    try:
+        FAST["band_bmm"] = True
+        with torch.no_grad():
+            y_bmm = attn(x)
+        FAST["band_bmm"] = False
+        with torch.no_grad():
+            y_ref = attn(x)
+    finally:
+        FAST["band_bmm"] = prev
+    assert torch.allclose(y_bmm, y_ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("variant", ["static_stride", "patch_ffn", "patch_ffn_fast"])
+def test_mel_band_roformer_supports_variants_and_bf16(variant):
+    from pymss_core.modules.bs_roformer import MelBandRoformer
+
+    torch.manual_seed(0)
+    model = MelBandRoformer(
+        dim=16,
+        depth=6,
+        stereo=True,
+        num_stems=1,
+        time_transformer_depth=1,
+        freq_transformer_depth=1,
+        num_bands=8,
+        heads=2,
+        dim_head=8,
+        attn_dropout=0.0,
+        ff_dropout=0.0,
+        flash_attn=False,
+        sample_rate=16000,
+        stft_n_fft=64,
+        stft_hop_length=16,
+        stft_win_length=64,
+        mask_estimator_depth=1,
+        mlp_expansion_factor=2,
+        variant=variant,
+    ).train()
+
+    audio = torch.randn(1, 2, 128)
+    out = model(audio)
+    assert out.shape == audio.shape
+    assert torch.isfinite(out).all()
+    out.abs().sum().backward()
+    missing = [n for n, p in model.named_parameters() if p.grad is None and "rotary_embed" not in n]
+    non_contig = [n for n, p in model.named_parameters() if not p.is_contiguous()]
+    assert not missing
+    assert not non_contig
+
+    # Verify bfloat16 forward does not crash on torch.view_as_complex
+    model_bf16 = model.eval().to(dtype=torch.bfloat16)
+    with torch.no_grad():
+        out_bf16 = model_bf16(audio)
+    assert out_bf16.shape == audio.shape
+    assert torch.isfinite(out_bf16).all()
