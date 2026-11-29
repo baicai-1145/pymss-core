@@ -318,3 +318,46 @@ def test_npu_fast_training_wrappers_preserve_parity_and_standard_checkpoint():
         assert torch.allclose(mbr_stock(audio), mbr_fast(audio), atol=1e-4, rtol=1e-4)
     mbr_reloaded = MelBandRoformer(**mbr_kw).eval()
     mbr_reloaded.load_state_dict(export_standard_state_dict(mbr_fast), strict=True)
+
+
+def test_fast_gemm_istft_fp16_backward_does_not_underflow_tiny_mse_gradients():
+    from pymss_core.modules.bs_roformer.npu_fast import FastGemmISTFT, _get_dft_mats, _get_env
+
+    torch.manual_seed(0)
+    n_fft, hop, length = 64, 16, 128
+    _, inv_fp32, win2 = _get_dft_mats(n_fft, hop, torch.device("cpu"), torch.float32)
+    _, inv_fp16, _ = _get_dft_mats(n_fft, hop, torch.device("cpu"), torch.float16)
+    frames = length // hop + 1
+    env = _get_env(n_fft, hop, frames, length, torch.device("cpu"), win2)
+
+    spec_ref = torch.randn(2, frames, (n_fft // 2 + 1) * 2, requires_grad=True)
+    spec_fp16 = spec_ref.detach().clone().requires_grad_(True)
+    tiny_grad = torch.randn(2, length) * 1e-8  # realistic masked_loss (MSE) per-sample grad
+
+    FastGemmISTFT.apply(spec_ref, inv_fp32, env, n_fft, hop, length).backward(tiny_grad)
+    FastGemmISTFT.apply(spec_fp16, inv_fp16, env, n_fft, hop, length).backward(tiny_grad)
+
+    assert spec_fp16.grad.abs().max() > 0.0
+    rel_err = (spec_ref.grad - spec_fp16.grad).abs().max() / spec_ref.grad.abs().max()
+    assert rel_err < 1e-2
+
+
+def test_fast_gemm_stft_preserves_precision_under_bf16_autocast():
+    from pymss_core.modules.bs_roformer.npu_fast import FastGemmISTFT, FastGemmSTFT, _get_dft_mats, _get_env
+
+    torch.manual_seed(0)
+    n_fft, hop, length = 64, 16, 128
+    x = torch.randn(2, length)
+    fwd_fp32, inv_fp32, win2 = _get_dft_mats(n_fft, hop, torch.device("cpu"), torch.float32)
+
+    spec_plain = FastGemmSTFT.apply(x, fwd_fp32, n_fft, hop)
+    env = _get_env(n_fft, hop, spec_plain.shape[1], length, torch.device("cpu"), win2)
+    wav_plain = FastGemmISTFT.apply(spec_plain, inv_fp32, env, n_fft, hop, length)
+
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        spec_auto = FastGemmSTFT.apply(x, fwd_fp32, n_fft, hop)
+        wav_auto = FastGemmISTFT.apply(spec_auto, inv_fp32, env, n_fft, hop, length)
+
+    assert spec_auto.dtype == torch.float32
+    assert torch.allclose(spec_plain, spec_auto, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(wav_plain, wav_auto, atol=1e-6, rtol=1e-6)

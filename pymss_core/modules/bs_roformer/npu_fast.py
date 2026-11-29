@@ -98,7 +98,8 @@ class FastGemmSTFT(torch.autograd.Function):
         pad = n_fft // 2
         xp = F.pad(x.float(), (pad, pad), mode="reflect")
         frames = xp.unfold(-1, n_fft, hop).contiguous()
-        out = F.linear(frames.to(fwd_mat.dtype), fwd_mat)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            out = F.linear(frames.to(fwd_mat.dtype), fwd_mat).float()
         ctx.save_for_backward(fwd_mat)
         ctx.meta = (n_fft, hop, x.shape[-1], frames.shape[1])
         return out
@@ -108,7 +109,13 @@ class FastGemmSTFT(torch.autograd.Function):
         (fwd_mat,) = ctx.saved_tensors
         n_fft, hop, length, frames = ctx.meta
         pad = n_fft // 2
-        dframes = torch.matmul(grad_out.to(fwd_mat.dtype), fwd_mat).float()
+        with torch.amp.autocast(device_type=grad_out.device.type, enabled=False):
+            if fwd_mat.dtype == torch.float16:
+                g_fp32 = grad_out.float()
+                scale = g_fp32.abs().amax().clamp(min=1e-30)
+                dframes = torch.matmul((g_fp32 / scale).to(fwd_mat.dtype), fwd_mat).float() * scale
+            else:
+                dframes = torch.matmul(grad_out.to(fwd_mat.dtype), fwd_mat).float()
         batch = dframes.shape[0]
         idx = _get_ola_idx(n_fft, hop, frames, dframes.device)
         out_pad = torch.zeros(batch, length + 2 * pad, device=dframes.device, dtype=torch.float32)
@@ -132,7 +139,8 @@ class FastGemmISTFT(torch.autograd.Function):
         hop: int,
         length: int,
     ):
-        frames = torch.matmul(spec_nt2f.to(inv_mat.dtype), inv_mat).float()
+        with torch.amp.autocast(device_type=spec_nt2f.device.type, enabled=False):
+            frames = torch.matmul(spec_nt2f.to(inv_mat.dtype), inv_mat).float()
         batch, num_frames, _ = frames.shape
         pad = n_fft // 2
         idx = _get_ola_idx(n_fft, hop, num_frames, frames.device)
@@ -150,7 +158,12 @@ class FastGemmISTFT(torch.autograd.Function):
         pad = n_fft // 2
         g_norm = F.pad(grad_out.float() / env_vec, (pad, pad))
         g_frames = g_norm.unfold(-1, n_fft, hop).contiguous()
-        dspec = F.linear(g_frames.to(inv_mat.dtype), inv_mat).to(grad_out.dtype)
+        with torch.amp.autocast(device_type=grad_out.device.type, enabled=False):
+            if inv_mat.dtype == torch.float16:
+                scale = g_frames.abs().amax().clamp(min=1e-30)
+                dspec = (F.linear((g_frames / scale).to(inv_mat.dtype), inv_mat).float() * scale).to(grad_out.dtype)
+            else:
+                dspec = F.linear(g_frames.to(inv_mat.dtype), inv_mat).to(grad_out.dtype)
         return dspec, None, None, None, None, None
 
 
@@ -334,9 +347,9 @@ def _make_fast_bsr_forward(dft_dtype: torch.dtype):
             x = self.convs[i](self.temporal_norms[i](x)) + x
             x = freq(x)
         masks = self.mask_estimators[0](self.final_norm(x))
-        masks_5d = masks.reshape(batch, frames, freq_bins, channels, 2).permute(0, 3, 1, 2, 4)
-        sr = spec_5d[..., 0].to(dtype=masks_5d.dtype)
-        si = spec_5d[..., 1].to(dtype=masks_5d.dtype)
+        masks_5d = masks.float().reshape(batch, frames, freq_bins, channels, 2).permute(0, 3, 1, 2, 4)
+        sr = spec_5d[..., 0].float()
+        si = spec_5d[..., 1].float()
         mr, mi = masks_5d[..., 0], masks_5d[..., 1]
         masked = torch.stack((sr * mr - si * mi, sr * mi + si * mr), dim=-1).reshape(batch * channels, frames, freq_bins * 2)
         env = _get_env(n_fft, hop, frames, length, raw_audio.device, win2)
