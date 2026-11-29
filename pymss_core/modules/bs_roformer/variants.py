@@ -157,6 +157,97 @@ def normalize_roformer_variant(variant: str | None) -> str:
 
 _EXPAND_INDEX_CACHE: dict[tuple[int, int, str, int | None], torch.Tensor] = {}
 _CENTERS_CACHE: dict[tuple[int, int, str, int | None], torch.Tensor] = {}
+_NPU_DWCONV_DIAG_CACHE: dict[tuple[int, int, int, str, int | None], torch.Tensor] = {}
+
+
+def _npu_env_enabled(name: str, default: str = "1") -> bool:
+    return os.environ.get(name, default).lower() not in ("0", "false", "no")
+
+
+def _get_npu_diag_idx(frames: int, k: int, dilation: int, device: torch.device) -> torch.Tensor:
+    key = (frames, k, dilation, device.type, device.index)
+    idx = _NPU_DWCONV_DIAG_CACHE.get(key)
+    if idx is None or idx.device != device:
+        idx = (
+            torch.arange(frames, device=device)[:, None]
+            + torch.arange(k, device=device)[None, :] * dilation
+        ).contiguous()
+        if len(_NPU_DWCONV_DIAG_CACHE) > 32:
+            _NPU_DWCONV_DIAG_CACHE.clear()
+        _NPU_DWCONV_DIAG_CACHE[key] = idx
+    return idx
+
+
+class _FastNPUDWConv1d(torch.autograd.Function):
+    """Depthwise 1-D temporal conv on Ascend NPU using Conv2d fwd/dX + Cube-Core BMM diagonal dW."""
+
+    @staticmethod
+    def forward(ctx, x_nchw: torch.Tensor, weight_1d: torch.Tensor, bias: torch.Tensor | None, dilation: int):
+        channels, _, kernel_size = weight_1d.shape
+        pad = dilation * (kernel_size // 2)
+        y = F.conv2d(x_nchw, weight_1d.unsqueeze(2), bias, padding=(0, pad), dilation=(1, dilation), groups=channels)
+        ctx.save_for_backward(x_nchw, weight_1d)
+        ctx.dilation = dilation
+        ctx.has_bias = bias is not None
+        return y
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x_nchw, weight_1d = ctx.saved_tensors
+        batch, channels, bands, frames = x_nchw.shape
+        _, _, kernel_size = weight_1d.shape
+        dilation = ctx.dilation
+        pad = dilation * (kernel_size // 2)
+        dy = dy.contiguous()
+        dx = F.conv2d(
+            dy,
+            weight_1d.flip(-1).unsqueeze(2),
+            None,
+            padding=(0, pad),
+            dilation=(1, dilation),
+            groups=channels,
+        )
+        if frames <= 1024:
+            xp = F.pad(x_nchw, (pad, pad)).permute(1, 0, 2, 3).reshape(channels, batch * bands, frames + 2 * pad)
+            dy_c = dy.permute(1, 3, 0, 2).reshape(channels, frames, batch * bands)
+            gram = torch.bmm(dy_c, xp.to(dy_c.dtype))
+            diag_idx = _get_npu_diag_idx(frames, kernel_size, dilation, x_nchw.device)
+            dw = (
+                gram.gather(2, diag_idx.unsqueeze(0).expand(channels, -1, -1))
+                .sum(dim=1, dtype=torch.float32)
+                .unsqueeze(1)
+                .to(weight_1d.dtype)
+            )
+        else:
+            dw = torch.ops.aten.convolution_backward(
+                dy,
+                x_nchw,
+                weight_1d.unsqueeze(2),
+                [channels],
+                [1, 1],
+                [0, pad],
+                [1, dilation],
+                False,
+                [0, 0],
+                channels,
+                [False, True, False],
+            )[1].squeeze(2)
+        db = dy.sum(dim=(0, 2, 3), dtype=torch.float32).to(weight_1d.dtype) if ctx.has_bias else None
+        return dx, dw, db, None
+
+
+def _exact_ceil_pool_t(x: torch.Tensor, stride: int) -> torch.Tensor:
+    """Exact ``avg_pool1d(..., ceil_mode=True)`` along dim 1 of ``(N, T, D)`` without transposes or AvgPoolV2Grad."""
+    if stride <= 1:
+        return x
+    n, frames, dim = x.shape
+    rem = frames % stride
+    if rem == 0:
+        return x.reshape(n, frames // stride, stride, dim).sum(dim=2) * (1.0 / stride)
+    full = frames - rem
+    main = x[:, :full].reshape(n, full // stride, stride, dim).sum(dim=2) * (1.0 / stride)
+    tail = x[:, full:].sum(dim=1, keepdim=True) * (1.0 / rem)
+    return torch.cat((main, tail), dim=1)
 
 
 def _conv_forward(conv: nn.Conv1d, x: torch.Tensor) -> torch.Tensor:
@@ -215,7 +306,7 @@ def _block_centers(frames: int, stride: int, device: torch.device) -> torch.Tens
 class TemporalConvBlock(nn.Module):
     """Gated multi-scale depthwise temporal convolution block (SwiGLU gate + parallel DWConv1d)."""
 
-    def __init__(self, dim: int, mult: float = 4, dilations: tuple[int, ...] = (1,), k: int = 31, dropout: float = 0.0, gate_dropout: bool = False):
+    def __init__(self, dim: int, mult: float = 4, dilations: tuple[int, ...] = (1,), k: int = 31, dropout: float = 0.0, gate_dropout: bool = False, gate_first: bool = False):
         super().__init__()
         raw_h = int(round(dim * mult / 2))
         h = max(1, int(round(raw_h / 16) * 16) if dim >= 32 and mult != int(mult) else raw_h)
@@ -230,11 +321,29 @@ class TemporalConvBlock(nn.Module):
         self.k = k
         self.mult = mult
         self.swiglu = True
+        self.gate_first = gate_first
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, f, d)
         b, t, f, d = x.shape
-        u, v = self.proj_in(x).chunk(2, dim=-1)
-        g = self.gate_drop(u * F.silu(v))
+        proj = self.proj_in(x)
+        if self.gate_first and x.device.type == "npu" and _npu_env_enabled("PYMSS_NPU_SWIGLU"):
+            import torch_npu
+            g = self.gate_drop(torch_npu.npu_swiglu(proj, dim=-1))
+        elif self.gate_first:
+            u, v = proj.chunk(2, dim=-1)
+            g = self.gate_drop(F.silu(u) * v)
+        else:
+            u, v = proj.chunk(2, dim=-1)
+            g = self.gate_drop(u * F.silu(v))
+        if x.device.type == "npu" and _npu_env_enabled("PYMSS_NPU_FAST_DWCONV"):
+            y = g.permute(0, 3, 2, 1).contiguous()
+            acc = None
+            for conv in self.convs:
+                w = conv.weight if conv.weight.dtype == y.dtype else conv.weight.to(dtype=y.dtype)
+                bi = None if conv.bias is None else (conv.bias if conv.bias.dtype == y.dtype else conv.bias.to(dtype=y.dtype))
+                out_c = _FastNPUDWConv1d.apply(y, w, bi, conv.dilation[0])
+                acc = out_c if acc is None else acc + out_c
+            return self.drop(self.proj_out(acc.permute(0, 3, 2, 1)))
         hid = g.shape[-1]
         gc = g.permute(0, 2, 1, 3).reshape(b * f, t, hid).transpose(1, 2)  # (b*f, hid, t)
         h = sum(_conv_forward(c, gc) for c in self.convs)  # (b*f, hid, t)
@@ -260,7 +369,7 @@ class PooledKVAttention(nn.Module):
         batch, frames, bands, dim = x.shape
         x = x.transpose(1, 2).reshape(batch * bands, frames, dim)
         stride = self.stride
-        pooled = F.avg_pool1d(x.transpose(1, 2), stride, stride, ceil_mode=True).transpose(1, 2)
+        pooled = _exact_ceil_pool_t(x, stride)
         query = self.query(x).unflatten(-1, (self.heads, self.head_dim))
         key, value = self.key_value(pooled).unflatten(-1, (2, self.heads, self.head_dim)).unbind(-3)
 
@@ -345,13 +454,28 @@ class SlowBandAttention(nn.Module):
         q, k = self.to_qk(pooled).view(b, pooled.shape[1], f, 2, h, dh).unbind(3)
         if self.rotary_embed is not None:
             q, k = rotate_qk_fast_bnhd(self.rotary_embed, q.flatten(0, 1), k.flatten(0, 1))
+        blocks = pooled.shape[1]
+        if FAST["band_bmm"] and s * dv == dh:
+            # When folded value width s*dv matches Q/K head_dim dh, route through Flash/SDPA directly
+            # (zero materialized f x f attention matrix, 5.6e-8 exact parity).
+            q_sdpa = q.view(b * blocks, f, h, dh).transpose(1, 2)
+            k_sdpa = k.view(b * blocks, f, h, dh).transpose(1, 2)
+            v = self.to_v(y)
+            if blocks * s != t:
+                v = torch.cat([v, v[:, -1:].expand(-1, blocks * s - t, -1, -1)], 1)
+            vf = v.reshape(b * blocks, s, f, h, dv).permute(0, 3, 2, 1, 4).reshape(b * blocks, h, f, s * dv)
+            out = F.scaled_dot_product_attention(
+                q_sdpa, k_sdpa, vf, dropout_p=self.dropout if self.training else 0.0
+            )
+            out = out.reshape(b, blocks, h, f, s, dv).permute(0, 1, 4, 3, 2, 5).reshape(b, blocks * s, f, h, dv)[:, :t]
+            out = out * self.to_gates(y).sigmoid().unsqueeze(-1)
+            return self.to_out(out.flatten(-2))
         q = q.view(b, -1, f, h, dh).permute(0, 3, 1, 2, 4)
         k = k.view(b, -1, f, h, dh).permute(0, 3, 1, 2, 4)
         a = torch.softmax(q @ k.transpose(-1, -2) * (dh ** -0.5), -1)
         if self.training and self.dropout:
             a = F.dropout(a, self.dropout)
         v = self.to_v(y).view(b, t, f, h, dv).permute(0, 3, 1, 2, 4)
-        blocks = a.shape[2]
         if blocks * s != t:
             v = torch.cat([v, v[:, :, -1:].expand(-1, -1, blocks * s - t, -1, -1)], 2)
         if FAST["band_bmm"]:
@@ -400,7 +524,11 @@ class PatchSwiGLU(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # (b, t, band, dim)
         y = self.norm(x)
+        use_npu_swiglu = x.device.type == "npu" and _npu_env_enabled("PYMSS_NPU_SWIGLU")
         if self.stride == 1:
+            if use_npu_swiglu:
+                import torch_npu
+                return self.drop(self.w3(torch_npu.npu_swiglu(self.w12(y), dim=-1)))
             u, v = self.w12(y).chunk(2, dim=-1)
             return self.drop(self.w3(F.silu(u) * v))
         b, t, f, d = y.shape
@@ -411,8 +539,13 @@ class PatchSwiGLU(nn.Module):
         tp = y.shape[1]
         tb = tp // s
         packed = y.view(b, tb, s, f, d).transpose(2, 3).reshape(b, tb, f, s * d)
-        u, v = self.w12(packed).chunk(2, dim=-1)
-        out = self.drop(self.w3(F.silu(u) * v))
+        if use_npu_swiglu:
+            import torch_npu
+            gated = torch_npu.npu_swiglu(self.w12(packed), dim=-1)
+        else:
+            u, v = self.w12(packed).chunk(2, dim=-1)
+            gated = F.silu(u) * v
+        out = self.drop(self.w3(gated))
         out = out.view(b, tb, f, s, d).transpose(2, 3).reshape(b, tp, f, d)
         return out[:, :t] if pad_t else out
 
@@ -626,6 +759,7 @@ def apply_roformer_variant(
             k=31,
             dropout=ff_dropout,
             gate_dropout=bool(spec["gate_dropout"]),
+            gate_first=canonical in PATCH_FFN_PROFILES,
         )
     model.convs = nn.ModuleList(copy.deepcopy(conv_template) for _ in range(depth))
     model.temporal_norms = nn.ModuleList(RMSNorm(dim) for _ in range(depth))

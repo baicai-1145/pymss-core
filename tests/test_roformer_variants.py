@@ -231,3 +231,90 @@ def test_mel_band_roformer_supports_variants_and_bf16(variant):
         out_bf16 = model_bf16(audio)
     assert out_bf16.shape == audio.shape
     assert torch.isfinite(out_bf16).all()
+
+
+def test_npu_fast_training_wrappers_preserve_parity_and_standard_checkpoint():
+    from pymss_core.modules.bs_roformer import (
+        BSRoformer,
+        MelBandRoformer,
+        enable_npu_fast_training,
+        export_standard_state_dict,
+        fast_multistft_l1_loss,
+    )
+
+    torch.manual_seed(0)
+    bsr_kw = dict(
+        dim=16,
+        depth=6,
+        stereo=True,
+        num_stems=1,
+        time_transformer_depth=1,
+        freq_transformer_depth=1,
+        freqs_per_bands=(8, 8, 8, 9),
+        heads=2,
+        dim_head=8,
+        attn_dropout=0.0,
+        ff_dropout=0.0,
+        flash_attn=False,
+        stft_n_fft=64,
+        stft_hop_length=16,
+        stft_win_length=64,
+        mask_estimator_depth=2,
+        mlp_expansion_factor=2,
+        variant="patch_ffn",
+    )
+    stock = BSRoformer(**bsr_kw).eval()
+    fast = BSRoformer(**bsr_kw).eval()
+    fast.load_state_dict(stock.state_dict())
+    enable_npu_fast_training(fast, batch_bands=True, fast_stft=True, dft_dtype=torch.float32, enable_npu_rope=False)
+
+    audio = torch.randn(2, 2, 128)
+    with torch.no_grad():
+        y_stock = stock(audio)
+        y_fast = fast(audio)
+    assert torch.allclose(y_stock, y_fast, atol=1e-4, rtol=1e-4)
+
+    fast.train()
+    out = fast(audio)
+    loss = fast_multistft_l1_loss(out, audio, fft_sizes=(32, 64), dft_dtype=torch.float32)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert all(p.is_contiguous() for p in fast.parameters())
+    assert not [n for n, p in fast.named_parameters() if p.requires_grad and p.grad is None and "rotary_embed" not in n]
+
+    exported = export_standard_state_dict(fast)
+    reloaded = BSRoformer(**bsr_kw).eval()
+    reloaded.load_state_dict(exported, strict=True)
+    with torch.no_grad():
+        assert torch.allclose(reloaded(audio), fast.eval()(audio), atol=1e-4, rtol=1e-4)
+
+    # Also verify MelBandRoformer with BatchedBandSplit + BatchedMaskEstimator
+    mbr_kw = dict(
+        dim=16,
+        depth=6,
+        stereo=True,
+        num_stems=1,
+        time_transformer_depth=1,
+        freq_transformer_depth=1,
+        num_bands=8,
+        heads=2,
+        dim_head=8,
+        attn_dropout=0.0,
+        ff_dropout=0.0,
+        flash_attn=False,
+        sample_rate=16000,
+        stft_n_fft=64,
+        stft_hop_length=16,
+        stft_win_length=64,
+        mask_estimator_depth=2,
+        mlp_expansion_factor=2,
+        variant="patch_ffn",
+    )
+    mbr_stock = MelBandRoformer(**mbr_kw).eval()
+    mbr_fast = MelBandRoformer(**mbr_kw).eval()
+    mbr_fast.load_state_dict(mbr_stock.state_dict())
+    enable_npu_fast_training(mbr_fast, batch_bands=True, fast_stft=False, enable_npu_rope=False)
+    with torch.no_grad():
+        assert torch.allclose(mbr_stock(audio), mbr_fast(audio), atol=1e-4, rtol=1e-4)
+    mbr_reloaded = MelBandRoformer(**mbr_kw).eval()
+    mbr_reloaded.load_state_dict(export_standard_state_dict(mbr_fast), strict=True)

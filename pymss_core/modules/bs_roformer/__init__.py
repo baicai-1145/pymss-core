@@ -12,5 +12,6 @@ BSConformer.__name__ = BSConformer.__qualname__ = "BSConformer"
 MelBandConformer = _conformer_variant(MelBandRoformer, inject_norm_output=True)
 MelBandConformer.__name__ = MelBandConformer.__qualname__ = "MelBandConformer"
 from .bs_roformer_hyperace import BSRoformerHyperACE
+from .npu_fast import enable_npu_fast_training, export_standard_state_dict, fast_multistft_l1_loss
 from .variants import ROFORMER_VARIANTS, normalize_roformer_variant
-__all__ = ("BSConformer", "BSRoformer", "BSRoformerHyperACE", "MelBandConformer", "MelBandRoformer", "ROFORMER_VARIANTS", "normalize_roformer_variant")
+__all__ = ("BSConformer", "BSRoformer", "BSRoformerHyperACE", "MelBandConformer", "MelBandRoformer", "ROFORMER_VARIANTS", "enable_npu_fast_training", "export_standard_state_dict", "fast_multistft_l1_loss", "normalize_roformer_variant")

@@ -140,6 +140,10 @@ class RMSNorm(Module):
     def __init__(self, dim): super().__init__(); self.scale,self.gamma,self._gamma_dtype_cache = dim**0.5, nn.Parameter(torch.ones(dim)), {}
     def clear_runtime_cache(self): _clear_cache_dicts(self, "_gamma_dtype_cache")
     def forward(self, x):
+        if x.device.type == "npu" and os.environ.get("PYMSS_NPU_RMSNORM", "1").lower() not in ("0", "false", "no"):
+            import torch_npu
+            gamma = self.gamma if self.gamma.dtype == x.dtype else self.gamma.to(dtype=x.dtype)
+            return torch_npu.npu_rms_norm(x, gamma, epsilon=1e-12)[0]
         if not self.training and x.dtype in (torch.float16, torch.bfloat16):
             key = (x.device.type, x.device.index, x.dtype, self.gamma.data_ptr(), self.gamma._version)
             gamma = self._gamma_dtype_cache.get(key)

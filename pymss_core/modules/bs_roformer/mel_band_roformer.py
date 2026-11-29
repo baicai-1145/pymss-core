@@ -64,6 +64,8 @@ class MelBandRoformer(RoformerRuntimeMixin, Module):
             # back onto the frequency axis in real space instead.
             masks = masks.contiguous().to(dtype=stft_repr.real.dtype)
             masks_summed = scatter_add_equivalent(masks, self.freq_indices, 2, f)
+            if masks_summed.dtype == torch.bfloat16:
+                masks_summed = masks_summed.float()
             masks_summed = torch.view_as_complex(masks_summed.contiguous())
         else:
             if masks.dtype == torch.bfloat16:
