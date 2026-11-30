@@ -24,6 +24,14 @@ while preserving the exact STFT / BandSplit / MaskEstimator / iSTFT interface:
   ``PatchSwiGLU`` FFN across all layers (strides 1, 2, 2, 4, 4, 4).
 - ``patch_ffn_fast``: Leaner ``patch_ffn`` profile with narrower conv/FFN/slow-attn
   widths for higher speedup at the same model ``dim``.
+- ``patch_ffn_stream``: Streaming-capable low-lookahead (~0.37s) ``patch_ffn`` with
+  8s sliding-window ``PooledKVAttention`` (``kv_window_tokens=172``,
+  ``kv_lookahead_blocks=8``) and asymmetric temporal convolutions (``left=23, right=7``),
+  preserving exact ``state_dict`` compatibility with ``patch_ffn`` and supporting
+  L3-cache-resident ring-buffer streaming via :class:`StreamingRoformer`.
+- ``patch_ffn_causal``: Strictly causal (zero lookahead beyond the 4-frame = 46.4 ms
+  block) ``patch_ffn`` with 8s causal sliding-window ``PooledKVAttention`` and
+  left-padded causal temporal convolutions (``left=30, right=0``).
 """
 
 from __future__ import annotations
@@ -63,6 +71,8 @@ _CONV_TIME_SPECS: dict[str, dict[str, object]] = {
     "hourglass_fast": {"dilations": (1,), "mult": 4, "gate_dropout": False},
     "patch_ffn": {"dilations": (1,), "mult": 1.5, "gate_dropout": False},
     "patch_ffn_fast": {"dilations": (1,), "mult": 1.25, "gate_dropout": False},
+    "patch_ffn_stream": {"dilations": (1,), "mult": 1.5, "gate_dropout": False},
+    "patch_ffn_causal": {"dilations": (1,), "mult": 1.5, "gate_dropout": False},
 }
 
 PATCH_FFN_PROFILES: dict[str, dict[str, object]] = {
@@ -79,6 +89,26 @@ PATCH_FFN_PROFILES: dict[str, dict[str, object]] = {
         "slow_stride": STATIC_STRIDE_FRAME_STRIDE,
         "ffn_strides": (1, 2, 2, 4, 4, 4),
         "ffn_ratios": (1.0, 0.75, 0.75, 0.75, 0.75, 0.75),
+    },
+    "patch_ffn_stream": {
+        "static_layers": STATIC_STRIDE_STATIC_LAYERS,
+        "slow_head_ratio": 0.75,
+        "slow_stride": STATIC_STRIDE_FRAME_STRIDE,
+        "ffn_strides": (1, 2, 2, 4, 4, 4),
+        "ffn_ratios": (7 / 6, 1.0, 1.0, 1.0, 1.0, 1.0),
+        "conv_right_pad": 7,
+        "kv_window_tokens": 172,
+        "kv_lookahead_blocks": 8,
+    },
+    "patch_ffn_causal": {
+        "static_layers": STATIC_STRIDE_STATIC_LAYERS,
+        "slow_head_ratio": 0.75,
+        "slow_stride": STATIC_STRIDE_FRAME_STRIDE,
+        "ffn_strides": (1, 2, 2, 4, 4, 4),
+        "ffn_ratios": (7 / 6, 1.0, 1.0, 1.0, 1.0, 1.0),
+        "conv_right_pad": 0,
+        "kv_window_tokens": 172,
+        "kv_lookahead_blocks": 0,
     },
 }
 
@@ -134,6 +164,14 @@ _VARIANT_DISPLAY_ALIASES: dict[str, str] = {
     "patch_ffn": "patch_ffn",
     "patchffnfast": "patch_ffn_fast",
     "patch_ffn_fast": "patch_ffn_fast",
+    "patchffnstream": "patch_ffn_stream",
+    "patch_ffn_stream": "patch_ffn_stream",
+    "patchffnstreamla32": "patch_ffn_stream",
+    "patch_ffn_stream_la32": "patch_ffn_stream",
+    "patchffncausal": "patch_ffn_causal",
+    "patch_ffn_causal": "patch_ffn_causal",
+    "patchffnstreamcausal": "patch_ffn_causal",
+    "patch_ffn_stream_causal": "patch_ffn_causal",
 }
 
 
@@ -236,6 +274,82 @@ class _FastNPUDWConv1d(torch.autograd.Function):
         return dx, dw, db, None
 
 
+class _FastNPUAsymDWConv1d(torch.autograd.Function):
+    """Asymmetric / causal depthwise Conv1d (left_pad, right_pad) with Cube-Core BMM dW on Ascend NPU."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x_bcf_t: torch.Tensor,
+        weight_1d: torch.Tensor,
+        bias: torch.Tensor | None,
+        left_pad: int,
+        right_pad: int,
+    ):
+        # Input layout: (B, C, F, T) to match _FastNPUDWConv1d; flatten (B, F) -> N for 1-D conv.
+        b, c, f_b, frames = x_bcf_t.shape
+        x_nct = x_bcf_t.permute(0, 2, 1, 3).reshape(b * f_b, c, frames)
+        x_pad = F.pad(x_nct, (left_pad, right_pad))
+        y_nct = F.conv2d(
+            x_pad.unsqueeze(2),
+            weight_1d.unsqueeze(2),
+            bias,
+            stride=(1, 1),
+            padding=(0, 0),
+            dilation=(1, 1),
+            groups=c,
+        ).squeeze(2)
+        ctx.save_for_backward(x_pad, weight_1d)
+        ctx.has_bias = bias is not None
+        ctx.meta = (b, c, f_b, frames, left_pad, int(weight_1d.shape[-1]))
+        return y_nct.reshape(b, f_b, c, frames).permute(0, 2, 1, 3).contiguous()
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_pad, weight_1d = ctx.saved_tensors
+        b, c, f_b, frames, left_pad, k = ctx.meta
+        dy = grad_out.permute(0, 2, 1, 3).reshape(b * f_b, c, frames).contiguous()
+        dx_pad = F.conv_transpose2d(
+            dy.unsqueeze(2),
+            weight_1d.unsqueeze(2),
+            None,
+            stride=(1, 1),
+            padding=(0, 0),
+            dilation=(1, 1),
+            groups=c,
+        ).squeeze(2)
+        dx = dx_pad[:, :, left_pad : left_pad + frames].reshape(b, f_b, c, frames).permute(0, 2, 1, 3).contiguous()
+
+        x_u = x_pad.unfold(-1, frames, 1).permute(1, 2, 0, 3).reshape(c, k, b * f_b * frames)
+        dy_c = dy.permute(1, 0, 2).reshape(c, b * f_b * frames, 1)
+        dw = torch.bmm(x_u.to(dy_c.dtype), dy_c).reshape(c, 1, k).to(weight_1d.dtype)
+        db = dy.sum(dim=(0, 2), dtype=torch.float32).to(weight_1d.dtype) if ctx.has_bias else None
+        return dx, dw, db, None, None
+
+
+_SLIDING_MASK_CACHE: dict[tuple[int, int, int, int, int, str, int | None], torch.Tensor] = {}
+
+
+def _get_sliding_window_mask(
+    frames: int,
+    tp: int,
+    stride: int,
+    kv_window: int,
+    lookahead_blocks: int,
+    device: torch.device,
+) -> torch.Tensor:
+    key = (frames, tp, stride, kv_window, lookahead_blocks, device.type, device.index)
+    mask = _SLIDING_MASK_CACHE.get(key)
+    if mask is None or mask.device != device:
+        bq = (torch.arange(frames, device=device) // stride)[:, None]
+        jk = torch.arange(tp, device=device)[None, :]
+        mask = ((jk <= bq + lookahead_blocks) & (jk > bq - kv_window)).contiguous()
+        if len(_SLIDING_MASK_CACHE) > 32:
+            _SLIDING_MASK_CACHE.clear()
+        _SLIDING_MASK_CACHE[key] = mask
+    return mask
+
+
 def _exact_ceil_pool_t(x: torch.Tensor, stride: int) -> torch.Tensor:
     """Exact ``avg_pool1d(..., ceil_mode=True)`` along dim 1 of ``(N, T, D)`` without transposes or AvgPoolV2Grad."""
     if stride <= 1:
@@ -251,8 +365,13 @@ def _exact_ceil_pool_t(x: torch.Tensor, stride: int) -> torch.Tensor:
 
 
 def _conv_forward(conv: nn.Conv1d, x: torch.Tensor) -> torch.Tensor:
-    """Depthwise Conv1d on ``(N, C, T)`` using 2-D channels_last on CPU fp32 when enabled."""
-    if x.device.type != "cpu" or not FAST.get("conv2d_cl", True) or conv.groups != conv.in_channels:
+    """Depthwise Conv1d on ``(N, C, T)`` using 2-D channels_last on x86 oneDNN/MKL-DNN CPU."""
+    if (
+        x.device.type != "cpu"
+        or not FAST.get("conv2d_cl", True)
+        or not torch.backends.mkldnn.is_available()
+        or conv.groups != conv.in_channels
+    ):
         return conv(x)
     y = F.conv2d(
         x.unsqueeze(2).contiguous(memory_format=torch.channels_last),
@@ -306,14 +425,35 @@ def _block_centers(frames: int, stride: int, device: torch.device) -> torch.Tens
 class TemporalConvBlock(nn.Module):
     """Gated multi-scale depthwise temporal convolution block (SwiGLU gate + parallel DWConv1d)."""
 
-    def __init__(self, dim: int, mult: float = 4, dilations: tuple[int, ...] = (1,), k: int = 31, dropout: float = 0.0, gate_dropout: bool = False, gate_first: bool = False):
+    def __init__(
+        self,
+        dim: int,
+        mult: float = 4,
+        dilations: tuple[int, ...] = (1,),
+        k: int = 31,
+        dropout: float = 0.0,
+        gate_dropout: bool = False,
+        gate_first: bool = False,
+        right_pad: int | None = None,
+    ):
         super().__init__()
         raw_h = int(round(dim * mult / 2))
         h = max(1, int(round(raw_h / 16) * 16) if dim >= 32 and mult != int(mult) else raw_h)
         self.proj_in = nn.Linear(dim, h * 2)
-        self.convs = nn.ModuleList(
-            nn.Conv1d(h, h, k, padding=(k // 2) * d, dilation=d, groups=h) for d in dilations
-        )
+        if right_pad is not None:
+            if tuple(dilations) != (1,):
+                raise ValueError(f"Asymmetric right_pad={right_pad} only supports dilations=(1,), got {dilations}")
+            if not (0 <= right_pad <= k - 1):
+                raise ValueError(f"right_pad must be in [0, {k - 1}], got {right_pad}")
+            self.left_pad: int | None = k - 1 - right_pad
+            self.right_pad: int | None = right_pad
+            self.convs = nn.ModuleList([nn.Conv1d(h, h, k, padding=0, dilation=1, groups=h)])
+        else:
+            self.left_pad = None
+            self.right_pad = None
+            self.convs = nn.ModuleList(
+                nn.Conv1d(h, h, k, padding=(k // 2) * d, dilation=d, groups=h) for d in dilations
+            )
         self.proj_out = nn.Linear(h, dim)
         self.drop = nn.Dropout(dropout)
         self.gate_drop = nn.Dropout(dropout) if gate_dropout else nn.Identity()
@@ -341,11 +481,16 @@ class TemporalConvBlock(nn.Module):
             for conv in self.convs:
                 w = conv.weight if conv.weight.dtype == y.dtype else conv.weight.to(dtype=y.dtype)
                 bi = None if conv.bias is None else (conv.bias if conv.bias.dtype == y.dtype else conv.bias.to(dtype=y.dtype))
-                out_c = _FastNPUDWConv1d.apply(y, w, bi, conv.dilation[0])
+                if self.right_pad is not None:
+                    out_c = _FastNPUAsymDWConv1d.apply(y, w, bi, self.left_pad, self.right_pad)
+                else:
+                    out_c = _FastNPUDWConv1d.apply(y, w, bi, conv.dilation[0])
                 acc = out_c if acc is None else acc + out_c
             return self.drop(self.proj_out(acc.permute(0, 3, 2, 1)))
         hid = g.shape[-1]
         gc = g.permute(0, 2, 1, 3).reshape(b * f, t, hid).transpose(1, 2)  # (b*f, hid, t)
+        if self.right_pad is not None:
+            gc = F.pad(gc, (self.left_pad, self.right_pad))
         h = sum(_conv_forward(c, gc) for c in self.convs)  # (b*f, hid, t)
         o = torch.matmul(self.proj_out.weight, h) + self.proj_out.bias[:, None]  # (b*f, d, t)
         return self.drop(o.reshape(b, f, d, t).permute(0, 3, 1, 2).contiguous())
@@ -354,9 +499,21 @@ class TemporalConvBlock(nn.Module):
 class PooledKVAttention(nn.Module):
     """Temporal attention with framewise queries and ``stride``-frame K/V pooling."""
 
-    def __init__(self, dim: int, rotary: nn.Module, dropout: float, head_dim: int = 64, heads: int = 2, stride: int = 4):
+    def __init__(
+        self,
+        dim: int,
+        rotary: nn.Module,
+        dropout: float,
+        head_dim: int = 64,
+        heads: int = 2,
+        stride: int = 4,
+        kv_window_tokens: int | None = None,
+        kv_lookahead_blocks: int | None = None,
+    ):
         super().__init__()
         self.heads, self.head_dim, self.stride = heads, head_dim, stride
+        self.kv_window_tokens = kv_window_tokens
+        self.kv_lookahead_blocks = 0 if kv_lookahead_blocks is None else int(kv_lookahead_blocks)
         width = heads * head_dim
         self.query = nn.Linear(dim, width)
         self.key_value = nn.Linear(dim, 2 * width)
@@ -383,7 +540,14 @@ class PooledKVAttention(nn.Module):
             query = apply_rotary_emb_fast(cos, sin, query).transpose(1, 2)
             key = apply_rotary_emb_fast(cos.index_select(1, centers), sin.index_select(1, centers), key).transpose(1, 2)
         value = value.transpose(1, 2).contiguous()
-        out = F.scaled_dot_product_attention(query, key, value, dropout_p=self.dropout if self.training else 0.0)
+        attn_mask = None
+        if self.kv_window_tokens is not None:
+            attn_mask = _get_sliding_window_mask(
+                frames, pooled.shape[1], stride, self.kv_window_tokens, self.kv_lookahead_blocks, x.device
+            )
+        out = F.scaled_dot_product_attention(
+            query, key, value, attn_mask=attn_mask, dropout_p=self.dropout if self.training else 0.0
+        )
         out = out.transpose(1, 2) * self.gates(x).sigmoid().unsqueeze(-1)
         return self.output(out.flatten(-2)).reshape(batch, bands, frames, dim).transpose(1, 2).contiguous()
 
@@ -751,6 +915,11 @@ def apply_roformer_variant(
     for layer in model.layers:
         layer[0] = nn.Identity()
 
+    patch_prof = PATCH_FFN_PROFILES.get(canonical, {})
+    conv_right_pad = patch_prof.get("conv_right_pad")
+    kv_window_tokens = patch_prof.get("kv_window_tokens")
+    kv_lookahead_blocks = patch_prof.get("kv_lookahead_blocks")
+
     with torch.random.fork_rng(devices=[]):
         conv_template = TemporalConvBlock(
             dim=dim,
@@ -760,6 +929,7 @@ def apply_roformer_variant(
             dropout=ff_dropout,
             gate_dropout=bool(spec["gate_dropout"]),
             gate_first=canonical in PATCH_FFN_PROFILES,
+            right_pad=None if conv_right_pad is None else int(conv_right_pad),
         )
     model.convs = nn.ModuleList(copy.deepcopy(conv_template) for _ in range(depth))
     model.temporal_norms = nn.ModuleList(RMSNorm(dim) for _ in range(depth))
@@ -772,7 +942,15 @@ def apply_roformer_variant(
             torch.manual_seed(6204)
             pkv_heads = min(2, heads)
             for i in POOL_KV_ATTENTION_LAYERS:
-                model.convs[i] = PooledKVAttention(dim, rotary, attn_dropout, head_dim=dim_head, heads=pkv_heads)
+                model.convs[i] = PooledKVAttention(
+                    dim,
+                    rotary,
+                    attn_dropout,
+                    head_dim=dim_head,
+                    heads=pkv_heads,
+                    kv_window_tokens=None if kv_window_tokens is None else int(kv_window_tokens),
+                    kv_lookahead_blocks=None if kv_lookahead_blocks is None else int(kv_lookahead_blocks),
+                )
 
     if canonical == "static_stride":
         with torch.random.fork_rng(devices=[]):

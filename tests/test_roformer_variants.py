@@ -84,7 +84,18 @@ def test_variant_builds_and_forwards(variant):
 
     assert model.variant == variant
     assert hasattr(model, "convs")
-    assert model.freq_4d is (variant in {"static_stride", "hourglass", "hourglass_fast", "patch_ffn", "patch_ffn_fast"})
+    assert model.freq_4d is (
+        variant
+        in {
+            "static_stride",
+            "hourglass",
+            "hourglass_fast",
+            "patch_ffn",
+            "patch_ffn_fast",
+            "patch_ffn_stream",
+            "patch_ffn_causal",
+        }
+    )
     assert out.shape[-1] == 2
     assert torch.isfinite(out).all()
 
@@ -361,3 +372,97 @@ def test_fast_gemm_stft_preserves_precision_under_bf16_autocast():
     assert spec_auto.dtype == torch.float32
     assert torch.allclose(spec_plain, spec_auto, atol=1e-6, rtol=1e-6)
     assert torch.allclose(wav_plain, wav_auto, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("variant", ["patch_ffn_stream", "patch_ffn_causal"])
+@pytest.mark.parametrize("t_step", [16, 64])
+def test_streaming_roformer_matches_full_sequence_exactly(variant, t_step):
+    from pymss_core.modules.bs_roformer import BSRoformer, StreamingRoformer
+
+    torch.manual_seed(42)
+    kw = dict(
+        dim=32,
+        depth=6,
+        stereo=True,
+        num_stems=1,
+        time_transformer_depth=1,
+        freq_transformer_depth=1,
+        freqs_per_bands=(2,) * 16 + (1,),
+        heads=4,
+        dim_head=8,
+        attn_dropout=0.0,
+        ff_dropout=0.0,
+        flash_attn=False,
+        stft_n_fft=64,
+        stft_hop_length=16,
+        stft_win_length=64,
+        mask_estimator_depth=2,
+        mlp_expansion_factor=2,
+        variant=variant,
+    )
+    m = BSRoformer(**kw).eval()
+    # Non-multiple-of-4 frame length (2048/16 + 1 = 129 frames) exercises tail flush too.
+    audio = torch.randn(1, 2, 2048)
+    with torch.inference_mode():
+        y_full = m(audio)
+        y_stream = StreamingRoformer(m).separate_streaming(audio, t_step=t_step)
+    assert y_stream.shape == y_full.shape
+    max_diff = (y_full - y_stream).abs().max().item()
+    assert max_diff < 1e-4, f"{variant} t_step={t_step} max_diff={max_diff}"
+
+
+def test_patch_ffn_stream_and_causal_share_exact_state_dict_with_patch_ffn():
+    from pymss_core.modules.bs_roformer import BSRoformer, normalize_roformer_variant
+
+    assert normalize_roformer_variant("PatchFFN-Stream") == "patch_ffn_stream"
+    assert normalize_roformer_variant("patch_ffn_stream_la32") == "patch_ffn_stream"
+    assert normalize_roformer_variant("PatchFFN-Causal") == "patch_ffn_causal"
+
+    kw = dict(
+        dim=192,
+        depth=6,
+        stereo=True,
+        num_stems=1,
+        time_transformer_depth=1,
+        freq_transformer_depth=1,
+        heads=8,
+        dim_head=64,
+        mask_estimator_depth=2,
+        mlp_expansion_factor=2,
+    )
+    m_bi = BSRoformer(**kw, variant="patch_ffn")
+    m_st = BSRoformer(**kw, variant="patch_ffn_stream")
+    m_ca = BSRoformer(**kw, variant="patch_ffn_causal")
+
+    assert sum(p.numel() for p in m_st.parameters()) == 11_882_490
+    assert sum(p.numel() for p in m_ca.parameters()) == 11_882_490
+    m_st.load_state_dict(m_bi.state_dict(), strict=True)
+    m_ca.load_state_dict(m_bi.state_dict(), strict=True)
+
+
+def test_fast_npu_asym_dwconv1d_grad_parity():
+    from pymss_core.modules.bs_roformer.variants import _FastNPUAsymDWConv1d
+
+    torch.manual_seed(0)
+    for left_pad, right_pad in [(30, 0), (23, 7)]:
+        x1 = torch.randn(2, 16, 4, 40, requires_grad=True)
+        w1 = torch.randn(16, 1, 31, requires_grad=True)
+        b1 = torch.randn(16, requires_grad=True)
+        x2, w2, b2 = [t.detach().clone().requires_grad_(True) for t in (x1, w1, b1)]
+        g = torch.randn_like(x1)
+
+        y_ref = torch.nn.functional.conv1d(
+            torch.nn.functional.pad(x1.permute(0, 2, 1, 3).reshape(8, 16, 40), (left_pad, right_pad)),
+            w1,
+            b1,
+            groups=16,
+        ).reshape(2, 4, 16, 40).permute(0, 2, 1, 3)
+        y_ref.backward(g)
+
+        y_fast = _FastNPUAsymDWConv1d.apply(x2, w2, b2, left_pad, right_pad)
+        y_fast.backward(g)
+
+        assert torch.allclose(y_ref, y_fast, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(x1.grad, x2.grad, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(w1.grad, w2.grad, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(b1.grad, b2.grad, atol=1e-4, rtol=1e-4)
