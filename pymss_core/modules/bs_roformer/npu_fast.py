@@ -347,15 +347,19 @@ def _make_fast_bsr_forward(dft_dtype: torch.dtype):
             x = self.layer_ins[i](x)
             x = self.convs[i](self.temporal_norms[i](x)) + x
             x = freq(x)
-        masks = self.mask_estimators[0](self.final_norm(self.out_up(x)))
-        masks_5d = masks.float().reshape(batch, frames, freq_bins, channels, 2).permute(0, 3, 1, 2, 4)
-        sr = spec_5d[..., 0].float()
-        si = spec_5d[..., 1].float()
-        mr, mi = masks_5d[..., 0], masks_5d[..., 1]
-        masked = torch.stack((sr * mr - si * mi, sr * mi + si * mr), dim=-1).reshape(batch * channels, frames, freq_bins * 2)
+        masks = self._estimate_masks(self.final_norm(self.out_up(x)))  # (B, S, T, F*C*2)
+        s_out = masks.shape[1]
+        masks_6d = masks.float().reshape(batch, s_out, frames, freq_bins, channels, 2).permute(0, 1, 4, 2, 3, 5)
+        sr = spec_5d[:, None, ..., 0].float()
+        si = spec_5d[:, None, ..., 1].float()
+        mr, mi = masks_6d[..., 0], masks_6d[..., 1]
+        masked = torch.stack((sr * mr - si * mi, sr * mi + si * mr), dim=-1).reshape(
+            batch * s_out * channels, frames, freq_bins * 2
+        )
         env = _get_env(n_fft, hop, frames, length, raw_audio.device, win2)
         wav = FastGemmISTFT.apply(masked, inv_mat, env, n_fft, hop, length)
-        return wav.reshape(batch, channels, length)
+        wav = wav.reshape(batch, s_out, channels, length)
+        return wav[:, 0] if s_out == 1 else wav
 
     return _fast_forward
 
@@ -389,7 +393,10 @@ def enable_npu_fast_training(
         and getattr(model, "freq_4d", False)
         and not getattr(model, "zero_dc", False)
         and not getattr(model, "skip_connection", False)
-        and len(getattr(model, "mask_estimators", ())) == 1
+        and (
+            getattr(model, "shared_mask_estimator", None) is not None
+            or len(getattr(model, "mask_estimators", ())) >= 1
+        )
         and not model.stft_kwargs.get("normalized", False)
         and int(model.stft_kwargs.get("n_fft", 0)) == int(model.stft_kwargs.get("win_length", -1))
     ):

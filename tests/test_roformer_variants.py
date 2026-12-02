@@ -606,6 +606,53 @@ def test_shared_multistem_mask_estimator_grad_parity_and_sparse_gating(arch, num
     assert float(y_sparse_stream[:, inactive].abs().max().item()) == 0.0
 
 
+def test_npu_fast_training_supports_4stem_shared_mask_estimator():
+    from pymss_core.modules.bs_roformer import (
+        BSRoformer,
+        enable_npu_fast_training,
+        export_standard_state_dict,
+    )
+
+    torch.manual_seed(77)
+    kw = dict(
+        dim=32,
+        depth=6,
+        stereo=True,
+        num_stems=4,
+        time_transformer_depth=1,
+        freq_transformer_depth=1,
+        freqs_per_bands=(2,) * 16 + (1,),
+        heads=4,
+        dim_head=8,
+        attn_dropout=0.0,
+        ff_dropout=0.0,
+        flash_attn=False,
+        stft_n_fft=64,
+        stft_hop_length=16,
+        stft_win_length=64,
+        mask_estimator_depth=2,
+        mlp_expansion_factor=2,
+        variant="patch_ffn_stream_s4",
+    )
+    m_ref = BSRoformer(**kw).eval()
+    m_fast = BSRoformer(**kw).eval()
+    m_fast.load_state_dict(m_ref.state_dict(), strict=True)
+    enable_npu_fast_training(m_fast, batch_bands=True, fast_stft=True, dft_dtype=torch.float32, enable_npu_rope=False)
+
+    audio = torch.randn(2, 2, 512)
+    with torch.inference_mode():
+        y_ref = m_ref(audio)
+        y_fast = m_fast(audio)
+    assert y_fast.shape == (2, 4, 2, 512)
+    assert (y_ref - y_fast).abs().max().item() < 1e-4
+
+    # Exported state_dict must reload cleanly into unwrapped BSRoformer.
+    m_reload = BSRoformer(**kw).eval()
+    m_reload.load_state_dict(export_standard_state_dict(m_fast), strict=True)
+    with torch.inference_mode():
+        assert (y_ref - m_reload(audio)).abs().max().item() < 1e-5
+
+
 def test_patch_ffn_stream_and_causal_share_exact_state_dict_with_patch_ffn():
     from pymss_core.modules.bs_roformer import BSRoformer, normalize_roformer_variant
 
