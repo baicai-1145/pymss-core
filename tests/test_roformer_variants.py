@@ -93,6 +93,8 @@ def test_variant_builds_and_forwards(variant):
             "patch_ffn",
             "patch_ffn_fast",
             "patch_ffn_stream",
+            "patch_ffn_stream_s4",
+            "patch_ffn_stream_s4_k15",
             "patch_ffn_causal",
         }
     )
@@ -374,8 +376,11 @@ def test_fast_gemm_stft_preserves_precision_under_bf16_autocast():
     assert torch.allclose(wav_plain, wav_auto, atol=1e-6, rtol=1e-6)
 
 
-@pytest.mark.parametrize("variant", ["patch_ffn_stream", "patch_ffn_causal"])
-@pytest.mark.parametrize("t_step", [16, 64])
+@pytest.mark.parametrize(
+    "variant",
+    ["patch_ffn_stream", "patch_ffn_stream_s4", "patch_ffn_stream_s4_k15", "patch_ffn_causal"],
+)
+@pytest.mark.parametrize("t_step", [8, 16, 64])
 def test_streaming_roformer_matches_full_sequence_exactly(variant, t_step):
     from pymss_core.modules.bs_roformer import BSRoformer, StreamingRoformer
 
@@ -405,10 +410,200 @@ def test_streaming_roformer_matches_full_sequence_exactly(variant, t_step):
     audio = torch.randn(1, 2, 2048)
     with torch.inference_mode():
         y_full = m(audio)
+        m.convs[0].rotary.clear_runtime_cache()
         y_stream = StreamingRoformer(m).separate_streaming(audio, t_step=t_step)
     assert y_stream.shape == y_full.shape
     max_diff = (y_full - y_stream).abs().max().item()
     assert max_diff < 1e-4, f"{variant} t_step={t_step} max_diff={max_diff}"
+    # StreamingRoformer computes RoPE per-chunk and must not leak O(N^2) entries into rotary caches.
+    assert len(getattr(m.convs[0].rotary, "_pymss_cos_sin_cache", {})) <= 1
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["patch_ffn_stream", "patch_ffn_stream_s4", "patch_ffn_stream_s4_k15", "patch_ffn_causal"],
+)
+@pytest.mark.parametrize("match_input_audio_length", [False, True])
+def test_streaming_roformer_matches_mel_band_roformer_exactly(variant, match_input_audio_length):
+    from pymss_core.modules.bs_roformer import MelBandRoformer, StreamingRoformer
+
+    torch.manual_seed(43)
+    m = MelBandRoformer(
+        dim=32,
+        depth=6,
+        stereo=True,
+        num_stems=1,
+        time_transformer_depth=1,
+        freq_transformer_depth=1,
+        num_bands=8,
+        heads=4,
+        dim_head=8,
+        attn_dropout=0.0,
+        ff_dropout=0.0,
+        flash_attn=False,
+        sample_rate=16000,
+        stft_n_fft=64,
+        stft_hop_length=16,
+        stft_win_length=64,
+        mask_estimator_depth=2,
+        mlp_expansion_factor=2,
+        match_input_audio_length=match_input_audio_length,
+        variant=variant,
+    ).eval()
+    audio = torch.randn(1, 2, 2048)
+    with torch.inference_mode():
+        y_full = m(audio)
+        y_stream = StreamingRoformer(m).separate_streaming(audio, t_step=32)
+    assert y_stream.shape == y_full.shape
+    max_diff = (y_full - y_stream).abs().max().item()
+    assert max_diff < 1e-4, f"MelBand {variant} match_len={match_input_audio_length} max_diff={max_diff}"
+
+
+def test_patch_ffn_stream_s4_supports_depth_12_and_streaming_parity():
+    from pymss_core.modules.bs_roformer import BSRoformer, StreamingRoformer
+    from pymss_core.modules.bs_roformer.variants import PooledKVAttention, SlowBandAttention, StaticBandMixer
+
+    torch.manual_seed(44)
+    m = BSRoformer(
+        dim=32,
+        depth=12,
+        stereo=True,
+        num_stems=1,
+        time_transformer_depth=1,
+        freq_transformer_depth=1,
+        freqs_per_bands=(2,) * 16 + (1,),
+        heads=4,
+        dim_head=8,
+        attn_dropout=0.0,
+        ff_dropout=0.0,
+        flash_attn=False,
+        stft_n_fft=64,
+        stft_hop_length=16,
+        stft_win_length=64,
+        mask_estimator_depth=2,
+        mlp_expansion_factor=2,
+        variant="patch_ffn_stream_s4",
+    ).eval()
+    pkv_idx = [i for i, c in enumerate(m.convs) if isinstance(c, PooledKVAttention)]
+    assert pkv_idx == [0, 4, 8, 10]
+    assert all(isinstance(m.layers[i][1].layers[0][0], StaticBandMixer) for i in range(6))
+    assert all(isinstance(m.layers[i][1].layers[0][0], SlowBandAttention) for i in range(6, 12))
+    assert [m.layers[i][1].layers[0][1].stride for i in range(12)] == [1] + [4] * 11
+
+    audio = torch.randn(1, 2, 2048)
+    with torch.inference_mode():
+        y_full = m(audio)
+        y_stream = StreamingRoformer(m).separate_streaming(audio, t_step=32)
+    assert y_stream.shape == y_full.shape
+    assert (y_full - y_stream).abs().max().item() < 1e-4
+
+
+def test_patch_ffn_large_dim_scaling_preserves_small_dim_and_caps_routing():
+    from pymss_core.modules.bs_roformer import BSRoformer
+
+    m384 = BSRoformer(
+        dim=384,
+        depth=12,
+        stereo=True,
+        num_stems=1,
+        time_transformer_depth=1,
+        freq_transformer_depth=1,
+        heads=8,
+        dim_head=64,
+        mask_estimator_depth=2,
+        mlp_expansion_factor=1,
+        stft_hop_length=640,
+        variant="patch_ffn_stream_s4",
+    ).eval()
+    assert m384.convs[0].heads == 2
+    assert m384.convs[1].proj_out.in_features == 208
+    assert m384.layers[0][1].layers[0][0].v_width == 192
+    assert m384.layers[6][1].layers[0][0].heads == 6
+    assert m384.layers[6][1].layers[0][0].v_dim == 16
+    assert m384.layers[0][1].layers[0][1].hidden == 384
+    assert m384.layers[1][1].layers[0][1].hidden == 256
+
+
+@pytest.mark.parametrize("arch", ["bs", "mel"])
+@pytest.mark.parametrize("num_stems", [4, 53])
+def test_shared_multistem_mask_estimator_grad_parity_and_sparse_gating(arch, num_stems):
+    from pymss_core.modules.bs_roformer import (
+        BSRoformer,
+        MelBandRoformer,
+        SharedMultiStemMaskEstimator,
+        StreamingRoformer,
+    )
+
+    torch.manual_seed(101 + num_stems)
+    common = dict(
+        dim=32,
+        depth=6,
+        stereo=True,
+        num_stems=num_stems,
+        time_transformer_depth=1,
+        freq_transformer_depth=1,
+        heads=4,
+        dim_head=8,
+        attn_dropout=0.0,
+        ff_dropout=0.0,
+        flash_attn=False,
+        stft_n_fft=64,
+        stft_hop_length=16,
+        stft_win_length=64,
+        mask_estimator_depth=2,
+        mlp_expansion_factor=2,
+        variant="patch_ffn_stream_s4",
+    )
+    if arch == "bs":
+        m = BSRoformer(**common, freqs_per_bands=(2,) * 16 + (1,))
+    else:
+        m = MelBandRoformer(**common, num_bands=8, sample_rate=16000)
+
+    assert isinstance(m.shared_mask_estimator, SharedMultiStemMaskEstimator)
+    assert len(m.mask_estimators) == 0
+    assert all(p.is_contiguous() for p in m.parameters())
+
+    # Training forward + backward reaches every parameter (including presence gate).
+    m.train()
+    audio = torch.randn(1, 2, 1024)
+    y_train = m(audio)
+    assert y_train.shape == (1, num_stems, 2, 1024)
+    assert m.shared_mask_estimator.last_presence_logits.shape[0] == 1
+    assert m.shared_mask_estimator.last_presence_logits.shape[2] == num_stems
+    y_train.abs().sum().backward()
+    missing = [n for n, p in m.named_parameters() if p.grad is None and "rotary_embed" not in n]
+    assert not missing, f"{arch} num_stems={num_stems} missing grads: {missing[:5]}"
+
+    # Eval full-sequence vs StreamingRoformer exact parity (dense mode).
+    m.eval()
+    with torch.inference_mode():
+        y_full = m(audio)
+        y_stream = StreamingRoformer(m).separate_streaming(audio, t_step=32)
+    assert y_stream.shape == y_full.shape
+    max_diff = (y_full - y_stream).abs().max().item()
+    assert max_diff < 1e-4, f"{arch} S={num_stems} stream parity diff={max_diff}"
+
+    # Sparse active-stem gating: suppress all stems except [0, 2] and verify exact parity on active
+    # stems + exact zeros on inactive stems (skipping inactive bmm/scatter_add/iSTFT).
+    with torch.no_grad():
+        m.shared_mask_estimator.presence_fc2.weight.zero_()
+        m.shared_mask_estimator.presence_fc2.bias.fill_(-20.0)
+        m.shared_mask_estimator.presence_fc2.bias[[0, 2]] = 20.0
+    m.shared_mask_estimator.presence_threshold = 0.0
+    with torch.inference_mode():
+        y_dense = m(audio)
+    m.shared_mask_estimator.presence_threshold = 0.5
+    with torch.inference_mode():
+        y_sparse_full = m(audio)
+        y_sparse_stream = StreamingRoformer(m).separate_streaming(audio, t_step=32)
+        y_active_only, active_idx = StreamingRoformer(m).separate_streaming(audio, t_step=32, return_active_only=True)
+    assert active_idx.tolist() == [0, 2]
+    assert (y_active_only - y_dense[:, [0, 2]]).abs().max().item() < 1e-4
+    assert (y_sparse_full[:, [0, 2]] - y_dense[:, [0, 2]]).abs().max().item() < 1e-4
+    assert (y_sparse_stream[:, [0, 2]] - y_dense[:, [0, 2]]).abs().max().item() < 1e-4
+    inactive = [i for i in range(num_stems) if i not in (0, 2)]
+    assert float(y_sparse_full[:, inactive].abs().max().item()) == 0.0
+    assert float(y_sparse_stream[:, inactive].abs().max().item()) == 0.0
 
 
 def test_patch_ffn_stream_and_causal_share_exact_state_dict_with_patch_ffn():
@@ -416,6 +611,8 @@ def test_patch_ffn_stream_and_causal_share_exact_state_dict_with_patch_ffn():
 
     assert normalize_roformer_variant("PatchFFN-Stream") == "patch_ffn_stream"
     assert normalize_roformer_variant("patch_ffn_stream_la32") == "patch_ffn_stream"
+    assert normalize_roformer_variant("PatchFFN-Stream-S4") == "patch_ffn_stream_s4"
+    assert normalize_roformer_variant("PatchFFN-Stream-S4-K15") == "patch_ffn_stream_s4_k15"
     assert normalize_roformer_variant("PatchFFN-Causal") == "patch_ffn_causal"
 
     kw = dict(

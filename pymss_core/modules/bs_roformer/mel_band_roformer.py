@@ -4,7 +4,8 @@ from .._dsp import mel_filterbank
 from ...device import scatter_add_blocked
 from ...vendor_shims import scatter_add_equivalent
 from .common import (MaskEstimator, RoformerRuntimeMixin, forward_roformer_mask_core, forward_spectral_roformer, ignore_roformer_training_kwargs, init_conformer_layers, init_roformer_band_modules, init_roformer_layers, init_roformer_runtime, init_roformer_stft, mask_to_complex_shape, roformer_stft_freq_bins, roformer_transformer_kwargs)
-from .variants import apply_roformer_variant, forward_roformer_variant_mask_core, normalize_roformer_variant
+from .multistem import SharedMultiStemMaskEstimator
+from .variants import PATCH_FFN_PROFILES, apply_roformer_variant, forward_roformer_variant_mask_core, normalize_roformer_variant
 class MelBandRoformer(RoformerRuntimeMixin, Module):
     # One class covers mel_band_roformer / mel_band_conformer: conformer=True swaps Transformer->Conformer layers
     # (identical layers.N.{0,1} state_dict layout). Corner-fill differs per variant (edge0 vs 0.25*neighbor).
@@ -13,7 +14,8 @@ class MelBandRoformer(RoformerRuntimeMixin, Module):
                  stft_n_fft=2048, stft_hop_length=512, stft_win_length=2048, stft_normalized=False, stft_window_fn=None,
                  zero_dc=True, mask_estimator_depth=1, match_input_audio_length=False, mlp_expansion_factor=4,
                  mlp_hidden_layers=None, skip_connection=False, conformer=False, ff_mult=4, conv_expansion_factor=2,
-                 conv_kernel_size=31, norm_output=None, variant=None, **kwargs):
+                 conv_kernel_size=31, norm_output=None, variant=None, shared_mask_estimator=None,
+                 num_mask_bases=None, mask_presence_threshold=0.0, **kwargs):
         super().__init__()
         ignore_roformer_training_kwargs(kwargs)
         canonical_variant = normalize_roformer_variant(variant)
@@ -41,7 +43,16 @@ class MelBandRoformer(RoformerRuntimeMixin, Module):
         self.register_buffer("num_freqs_per_band", num_freqs_per_band, persistent=False)
         self.register_buffer("num_bands_per_freq", num_bands_per_freq, persistent=False)
         self.register_buffer("num_bands_per_channel_freq", num_bands_per_freq.repeat_interleave(self.audio_channels).view(1, 1, -1, 1), persistent=False)
-        init_roformer_band_modules(self, dim=dim, freqs_per_bands_with_complex=tuple(2 * f * self.audio_channels for f in num_freqs_per_band.tolist()), num_stems=num_stems, mask_estimator_cls=MaskEstimator, mask_estimator_depth=mask_estimator_depth, mlp_expansion_factor=mlp_expansion_factor, mask_estimator_kwargs={"mlp_hidden_layers": mlp_hidden_layers})
+        freqs_with_complex = tuple(2 * f * self.audio_channels for f in num_freqs_per_band.tolist())
+        use_shared_mask = (shared_mask_estimator is True) or (
+            shared_mask_estimator is None and num_stems > 1 and canonical_variant in PATCH_FFN_PROFILES
+        )
+        init_roformer_band_modules(self, dim=dim, freqs_per_bands_with_complex=freqs_with_complex, num_stems=0 if use_shared_mask else num_stems, mask_estimator_cls=MaskEstimator, mask_estimator_depth=mask_estimator_depth, mlp_expansion_factor=mlp_expansion_factor, mask_estimator_kwargs={"mlp_hidden_layers": mlp_hidden_layers})
+        self.shared_mask_estimator = (
+            SharedMultiStemMaskEstimator(dim=dim, dim_inputs=freqs_with_complex, num_stems=num_stems, num_bases=num_mask_bases, presence_threshold=mask_presence_threshold)
+            if use_shared_mask
+            else None
+        )
         self.zero_dc, self.match_input_audio_length = zero_dc, match_input_audio_length
         if canonical_variant != "baseline":
             apply_roformer_variant(self, canonical_variant, dim=dim, heads=heads, dim_head=dim_head, attn_dropout=attn_dropout, ff_dropout=ff_dropout)
@@ -59,6 +70,21 @@ class MelBandRoformer(RoformerRuntimeMixin, Module):
         stft_repr = torch.view_as_complex(stft_repr.unsqueeze(1))
         num_stems = self._active_source_count()
         b, s, f, t = context.batch, num_stems, stft_repr.shape[2], stft_repr.shape[-1]
+        shared = getattr(self, "shared_mask_estimator", None)
+        active_idx = None
+        if (
+            not torch.is_grad_enabled()
+            and s > 1
+            and shared is not None
+            and getattr(shared, "presence_threshold", 0.0) > 0.0
+        ):
+            active_mask = masks.abs().amax(dim=(0, 2, 3, 4)) > 0
+            if not bool(active_mask.all()):
+                active_idx = active_mask.nonzero(as_tuple=False).flatten()
+                if active_idx.numel() == 0:
+                    return stft_repr.new_zeros((b, s, f, t))
+                masks = masks.index_select(1, active_idx)
+        s_eff = int(masks.shape[1])
         if stft_repr.device.type in ("mps", "npu") or scatter_add_blocked(stft_repr.device):
             # Complex scatter_add_ is unavailable on these stacks; fold the bands
             # back onto the frequency axis in real space instead.
@@ -71,10 +97,15 @@ class MelBandRoformer(RoformerRuntimeMixin, Module):
             if masks.dtype == torch.bfloat16:
                 masks = masks.float()
             masks = torch.view_as_complex(masks.contiguous()).to(dtype=stft_repr.dtype)
-            scatter_indices = self.freq_indices[None, None, :, None].expand(b, s, -1, t)
-            masks_summed = stft_repr.new_zeros(b, s, f, t)
+            scatter_indices = self.freq_indices[None, None, :, None].expand(b, s_eff, -1, t)
+            masks_summed = stft_repr.new_zeros(b, s_eff, f, t)
             masks_summed.scatter_add_(2, scatter_indices, masks)
-        return stft_repr * (masks_summed / self.num_bands_per_channel_freq.clamp(min=1e-8))
+        masked_active = stft_repr * (masks_summed / self.num_bands_per_channel_freq.clamp(min=1e-8))
+        if active_idx is not None:
+            full = masked_active.new_zeros((b, s, f, t))
+            full.index_copy_(1, active_idx, masked_active)
+            return full
+        return masked_active
     def forward(self, raw_audio):
         if self._use_mlx_full_forward(raw_audio):
             try:

@@ -129,33 +129,6 @@ PATCH_FFN_PROFILES: dict[str, dict[str, object]] = {
         "kv_lookahead_blocks": 6,
         "conv_k": 15,
     },
-    "patch_ffn_stream_s4": {
-        # 2026-12-02 campaign production config (docs/07):
-        # stride-4 FFN at L1/L2 (quality-preserving, +0.07 dB hotstart lineage),
-        # kv69 inference window (+0.19 dB zero-shot free lunch at hop640),
-        # tuned for hop=640 (kv 69 tokens ~= 4s physical window).
-        "static_layers": STATIC_STRIDE_STATIC_LAYERS,
-        "slow_head_ratio": 0.75,
-        "slow_stride": STATIC_STRIDE_FRAME_STRIDE,
-        "ffn_strides": (1, 4, 4, 4, 4, 4),
-        "ffn_ratios": (7 / 6, 1.0, 1.0, 1.0, 1.0, 1.0),
-        "conv_right_pad": 6,
-        "kv_window_tokens": 69,
-        "kv_lookahead_blocks": 6,
-    },
-    "patch_ffn_stream_s4_k15": {
-        # same as stream_s4 plus temporal conv kernel 31 -> 15 (WSA 100ms receptive field,
-        # probe cost -0.12 dB, saves ~half the DWConv taps)
-        "static_layers": STATIC_STRIDE_STATIC_LAYERS,
-        "slow_head_ratio": 0.75,
-        "slow_stride": STATIC_STRIDE_FRAME_STRIDE,
-        "ffn_strides": (1, 4, 4, 4, 4, 4),
-        "ffn_ratios": (7 / 6, 1.0, 1.0, 1.0, 1.0, 1.0),
-        "conv_right_pad": 6,
-        "kv_window_tokens": 69,
-        "kv_lookahead_blocks": 6,
-        "conv_k": 15,
-    },
     "patch_ffn_causal": {
         "static_layers": STATIC_STRIDE_STATIC_LAYERS,
         "slow_head_ratio": 0.75,
@@ -225,6 +198,7 @@ _VARIANT_DISPLAY_ALIASES: dict[str, str] = {
     "patchffnstreams4": "patch_ffn_stream_s4",
     "patch_ffn_stream_s4": "patch_ffn_stream_s4",
     "patchffnstream_s4_k15": "patch_ffn_stream_s4_k15",
+    "patchffnstreams4k15": "patch_ffn_stream_s4_k15",
     "patch_ffn_stream_s4_k15": "patch_ffn_stream_s4_k15",
     "patch_ffn_stream": "patch_ffn_stream",
     "patchffnstreamla32": "patch_ffn_stream",
@@ -425,6 +399,47 @@ def _exact_ceil_pool_t(x: torch.Tensor, stride: int) -> torch.Tensor:
     return torch.cat((main, tail), dim=1)
 
 
+def _conv_forward_ntc(conv: nn.Conv1d, x_ntc: torch.Tensor) -> torch.Tensor:
+    """Depthwise Conv1d on ``(N, T, C)`` using zero-copy channels_last on x86 oneDNN/MKL-DNN CPU."""
+    if (
+        x_ntc.device.type == "cpu"
+        and FAST.get("conv2d_cl", True)
+        and torch.backends.mkldnn.is_available()
+        and conv.groups == conv.in_channels
+    ):
+        # Contiguous (N, T, C) viewed as (N, C, 1, T) is already channels_last with zero copy.
+        x_cl = x_ntc.contiguous().unsqueeze(1).permute(0, 3, 1, 2)
+        y_cl = F.conv2d(
+            x_cl,
+            conv.weight.unsqueeze(2),
+            conv.bias,
+            padding=(0, conv.padding[0]),
+            dilation=(1, conv.dilation[0]),
+            groups=conv.groups,
+        )
+        return y_cl.squeeze(2).transpose(1, 2)
+    if (
+        not torch.is_grad_enabled()
+        and x_ntc.device.type == "cpu"
+        and conv.groups == conv.in_channels
+        and conv.dilation == (1,)
+        and conv.padding == (0,)
+        and conv.stride == (1,)
+    ):
+        # Non-oneDNN CPU inference fallback (e.g. Apple Silicon ARM): avoid PyTorch's
+        # per-group scalar _slow_conv2d_forward and NCHW<->NTC transposes.
+        k = conv.kernel_size[0]
+        t_out = x_ntc.shape[1] - k + 1
+        w = conv.weight.squeeze(1)
+        out = x_ntc[:, :t_out] * w[:, 0]
+        for j in range(1, k):
+            out.addcmul_(x_ntc[:, j : j + t_out], w[:, j])
+        if conv.bias is not None:
+            out.add_(conv.bias)
+        return out
+    return conv(x_ntc.transpose(1, 2).contiguous()).transpose(1, 2)
+
+
 def _conv_forward(conv: nn.Conv1d, x: torch.Tensor) -> torch.Tensor:
     """Depthwise Conv1d on ``(N, C, T)`` using 2-D channels_last on x86 oneDNN/MKL-DNN CPU."""
     if (
@@ -532,10 +547,12 @@ class TemporalConvBlock(nn.Module):
             g = self.gate_drop(torch_npu.npu_swiglu(proj, dim=-1))
         elif self.gate_first:
             u, v = proj.chunk(2, dim=-1)
-            g = self.gate_drop(F.silu(u) * v)
+            gated = F.silu(u).mul_(v) if not torch.is_grad_enabled() else F.silu(u) * v
+            g = self.gate_drop(gated)
         else:
             u, v = proj.chunk(2, dim=-1)
-            g = self.gate_drop(u * F.silu(v))
+            gated = F.silu(v).mul_(u) if not torch.is_grad_enabled() else u * F.silu(v)
+            g = self.gate_drop(gated)
         if x.device.type == "npu" and _npu_env_enabled("PYMSS_NPU_FAST_DWCONV"):
             y = g.permute(0, 3, 2, 1).contiguous()
             acc = None
@@ -549,12 +566,14 @@ class TemporalConvBlock(nn.Module):
                 acc = out_c if acc is None else acc + out_c
             return self.drop(self.proj_out(acc.permute(0, 3, 2, 1)))
         hid = g.shape[-1]
-        gc = g.permute(0, 2, 1, 3).reshape(b * f, t, hid).transpose(1, 2)  # (b*f, hid, t)
+        gc_ntc = g.transpose(1, 2).reshape(b * f, t, hid)  # (b*f, t, hid)
         if self.right_pad is not None:
-            gc = F.pad(gc, (self.left_pad, self.right_pad))
-        h = sum(_conv_forward(c, gc) for c in self.convs)  # (b*f, hid, t)
-        o = torch.matmul(self.proj_out.weight, h) + self.proj_out.bias[:, None]  # (b*f, d, t)
-        return self.drop(o.reshape(b, f, d, t).permute(0, 3, 1, 2).contiguous())
+            gc_ntc = F.pad(gc_ntc, (0, 0, self.left_pad, self.right_pad))
+        h_ntc = _conv_forward_ntc(self.convs[0], gc_ntc)
+        for c in self.convs[1:]:
+            h_ntc = h_ntc + _conv_forward_ntc(c, gc_ntc)
+        o = self.proj_out(h_ntc)  # single GEMM (b*f*t, hid) @ (hid, d)
+        return self.drop(o.reshape(b, f, t, d).transpose(1, 2).contiguous())
 
 
 class PooledKVAttention(nn.Module):
@@ -616,16 +635,28 @@ class PooledKVAttention(nn.Module):
 class StaticBandMixer(nn.Module):
     """Content-independent per-head static band mixing matrix with input-dependent output gating."""
 
-    def __init__(self, dim: int, heads: int, dropout: float = 0.0, norm: nn.Module | None = None, num_bands: int = DEFAULT_BANDS):
+    def __init__(
+        self,
+        dim: int,
+        heads: int,
+        dropout: float = 0.0,
+        norm: nn.Module | None = None,
+        num_bands: int = DEFAULT_BANDS,
+        v_width: int | None = None,
+    ):
         super().__init__()
         self.heads = heads
+        vw = dim if v_width is None else int(v_width)
+        if vw % heads != 0:
+            raise ValueError(f"StaticBandMixer v_width ({vw}) must be divisible by heads ({heads})")
+        self.v_width = vw
         self.norm = RMSNorm(dim) if norm is None else norm
-        self.to_v = nn.Linear(dim, dim, bias=False)
+        self.to_v = nn.Linear(dim, vw, bias=False)
         self.weight = nn.Parameter(
             torch.eye(num_bands).repeat(heads, 1, 1) + torch.randn(heads, num_bands, num_bands) / math.sqrt(2 * num_bands)
         )
         self.to_gates = nn.Linear(dim, heads)
-        self.to_out = nn.Sequential(nn.Linear(dim, dim, bias=False), nn.Dropout(dropout))
+        self.to_out = nn.Sequential(nn.Linear(vw, dim, bias=False), nn.Dropout(dropout))
         self.drop = nn.Dropout(dropout)
 
     def set_cuda_attention_backend(self, backend=None):
@@ -636,16 +667,18 @@ class StaticBandMixer(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # (..., band, dim)
         y = self.norm(x)
-        h, bands, dim = self.heads, y.shape[-2], y.shape[-1]
-        c = dim // h
+        h, bands = self.heads, y.shape[-2]
+        c = self.v_width // h
         lead = y.shape[:-2]
         flat = math.prod(lead) if lead else 1
         v = self.to_v(y).reshape(flat, bands, h, c).permute(2, 1, 0, 3).reshape(h, bands, flat * c)
         z = torch.bmm(self.weight, v).reshape(h, bands, flat, c).permute(2, 1, 0, 3)
         if self.training and self.drop.p:
             z = self.drop(z)
-        z = z * self.to_gates(y).reshape(flat, bands, h).sigmoid().unsqueeze(-1)
-        return self.to_out(z.reshape(*lead, bands, h * c))
+        gates = self.to_gates(y).reshape(flat, bands, h)
+        gates = gates.sigmoid_() if not torch.is_grad_enabled() else gates.sigmoid()
+        z = z * gates.unsqueeze(-1)
+        return self.to_out(z.reshape(*lead, bands, self.v_width))
 
 
 class SlowBandAttention(nn.Module):
@@ -693,7 +726,9 @@ class SlowBandAttention(nn.Module):
                 q_sdpa, k_sdpa, vf, dropout_p=self.dropout if self.training else 0.0
             )
             out = out.reshape(b, blocks, h, f, s, dv).permute(0, 1, 4, 3, 2, 5).reshape(b, blocks * s, f, h, dv)[:, :t]
-            out = out * self.to_gates(y).sigmoid().unsqueeze(-1)
+            gates = self.to_gates(y)
+            gates = gates.sigmoid_() if not torch.is_grad_enabled() else gates.sigmoid()
+            out = out * gates.unsqueeze(-1)
             return self.to_out(out.flatten(-2))
         q = q.view(b, -1, f, h, dh).permute(0, 3, 1, 2, 4)
         k = k.view(b, -1, f, h, dh).permute(0, 3, 1, 2, 4)
@@ -755,7 +790,8 @@ class PatchSwiGLU(nn.Module):
                 import torch_npu
                 return self.drop(self.w3(torch_npu.npu_swiglu(self.w12(y), dim=-1)))
             u, v = self.w12(y).chunk(2, dim=-1)
-            return self.drop(self.w3(F.silu(u) * v))
+            gated = F.silu(u).mul_(v) if not torch.is_grad_enabled() else F.silu(u) * v
+            return self.drop(self.w3(gated))
         b, t, f, d = y.shape
         s = self.stride
         pad_t = (-t) % s
@@ -769,7 +805,7 @@ class PatchSwiGLU(nn.Module):
             gated = torch_npu.npu_swiglu(self.w12(packed), dim=-1)
         else:
             u, v = self.w12(packed).chunk(2, dim=-1)
-            gated = F.silu(u) * v
+            gated = F.silu(u).mul_(v) if not torch.is_grad_enabled() else F.silu(u) * v
         out = self.drop(self.w3(gated))
         out = out.view(b, tb, f, s, d).transpose(2, 3).reshape(b, tp, f, d)
         return out[:, :t] if pad_t else out
@@ -950,6 +986,54 @@ class BlockSlowBandAttention(nn.Module):
         return expand_blocks(out, s, t)
 
 
+def _scaled_patch_ffn_conv_mult(dim: int, base_mult: float) -> float:
+    """Sub-linear ``sqrt(dim / 192)`` hidden scaling for TemporalConvBlock above dim=192.
+
+    Preserves exact historical width for ``dim <= 192`` (e.g. ``192 * 1.5 / 2 = 144``)
+    and scales smoothly to ``~208`` at ``dim=384`` instead of growing O(dim^2).
+    """
+    if dim <= 192:
+        return base_mult
+    return base_mult * ((192.0 / float(dim)) ** 0.5)
+
+
+def _scaled_patch_ffn_hidden(dim: int, base_ratio: float, *, is_first_layer: bool) -> int:
+    """Scale PatchSwiGLU hidden width with ``dim`` while capping L1+ ratio at 2/3 for large dim."""
+    if dim <= 192:
+        return _patch_ffn_hidden(dim, base_ratio)
+    if is_first_layer:
+        eff_ratio = max(1.0, base_ratio * ((192.0 / float(dim)) ** 0.25))
+    else:
+        eff_ratio = max(2.0 / 3.0, base_ratio * ((192.0 / float(dim)) ** 0.585))
+    return _patch_ffn_hidden(dim, eff_ratio)
+
+
+def _scaled_static_v_width(dim: int, heads: int) -> int:
+    """Cap StaticBandMixer value width at 192 (aligned to ``heads``) above dim=192."""
+    if dim <= 192:
+        return dim
+    cap = (192 // heads) * heads if heads <= 192 else dim
+    return min(dim, max(heads, cap))
+
+
+def _resolve_patch_ffn_schedule(
+    prof: dict[str, object], depth: int
+) -> tuple[tuple[int, ...], int, tuple[int, ...], tuple[float, ...]]:
+    """Scale a 6-layer ``patch_ffn`` schedule cleanly to arbitrary ``depth >= 2``."""
+    base_strides = tuple(prof["ffn_strides"])
+    base_ratios = tuple(prof["ffn_ratios"])
+    if depth == 6:
+        return POOL_KV_ATTENTION_LAYERS, int(prof["static_layers"]), base_strides, base_ratios
+    pkv_layers = tuple(sorted({0, *range(4, max(1, depth - 1), 4), max(0, depth - 2)}))
+    static_layers = depth // 2
+    ffn_strides = tuple(
+        base_strides[0] if i == 0 else (base_strides[1] if i < static_layers else base_strides[-1])
+        for i in range(depth)
+    )
+    ffn_ratios = tuple(base_ratios[0] if i == 0 else base_ratios[-1] for i in range(depth))
+    return pkv_layers, static_layers, ffn_strides, ffn_ratios
+
+
 def apply_roformer_variant(
     model: nn.Module,
     variant: str,
@@ -970,8 +1054,15 @@ def apply_roformer_variant(
 
     depth = len(model.layers)
     num_bands = len(model.band_split.to_features)
-    if depth != 6 or model.skip_connection:
-        raise ValueError(f"BS-RoFormer variant {canonical!r} requires depth=6 and skip_connection=False (got depth={depth}, skip_connection={model.skip_connection})")
+    if canonical in PATCH_FFN_PROFILES:
+        if depth < 2 or model.skip_connection:
+            raise ValueError(
+                f"BS-RoFormer variant {canonical!r} requires depth>=2 and skip_connection=False (got depth={depth}, skip_connection={model.skip_connection})"
+            )
+    elif depth != 6 or model.skip_connection:
+        raise ValueError(
+            f"BS-RoFormer variant {canonical!r} requires depth=6 and skip_connection=False (got depth={depth}, skip_connection={model.skip_connection})"
+        )
 
     if layer_dims is None:
         dims = (dim,) * depth
@@ -997,15 +1088,18 @@ def apply_roformer_variant(
     kv_lookahead_blocks = patch_prof.get("kv_lookahead_blocks")
     conv_k = int(patch_prof.get("conv_k", 31))
 
+    is_patch_ffn = canonical in PATCH_FFN_PROFILES
+    conv_mult_dim = _scaled_patch_ffn_conv_mult(dim, float(spec["mult"])) if is_patch_ffn else float(spec["mult"])
+
     with torch.random.fork_rng(devices=[]):
         conv_template = TemporalConvBlock(
             dim=dim,
-            mult=float(spec["mult"]),
+            mult=conv_mult_dim,
             dilations=tuple(spec["dilations"]),
             k=conv_k,
             dropout=ff_dropout,
             gate_dropout=bool(spec["gate_dropout"]),
-            gate_first=canonical in PATCH_FFN_PROFILES,
+            gate_first=is_patch_ffn,
             right_pad=None if conv_right_pad is None else int(conv_right_pad),
         )
     # Widths are per-layer: ``dims[i]`` is the channel count inside layer i's
@@ -1026,14 +1120,15 @@ def apply_roformer_variant(
         if dims[i] != dim:
             with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(6600 + i)
+                conv_mult_i = _scaled_patch_ffn_conv_mult(dims[i], float(spec["mult"])) if is_patch_ffn else float(spec["mult"])
                 model.convs[i] = TemporalConvBlock(
                     dim=dims[i],
-                    mult=float(spec["mult"]),
+                    mult=conv_mult_i,
                     dilations=tuple(spec["dilations"]),
                     k=conv_k,
                     dropout=ff_dropout,
                     gate_dropout=bool(spec["gate_dropout"]),
-                    gate_first=canonical in PATCH_FFN_PROFILES,
+                    gate_first=is_patch_ffn,
                     right_pad=None if conv_right_pad is None else int(conv_right_pad),
                 )
         prev_dim = dims[i]
@@ -1042,11 +1137,17 @@ def apply_roformer_variant(
 
     rotary = model.layers[0][1].layers[0][0].rotary_embed
 
+    pkv_layers = POOL_KV_ATTENTION_LAYERS
+    if canonical in PATCH_FFN_PROFILES:
+        pkv_layers, static_layers, ffn_strides, ffn_ratios = _resolve_patch_ffn_schedule(
+            PATCH_FFN_PROFILES[canonical], depth
+        )
+
     if canonical in ("pool_kv", "static_stride", *PATCH_FFN_PROFILES.keys()):
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(6204)
             pkv_heads = min(2, heads)
-            for i in POOL_KV_ATTENTION_LAYERS:
+            for i in pkv_layers:
                 model.convs[i] = PooledKVAttention(
                     dims[i],
                     rotary,
@@ -1082,13 +1183,10 @@ def apply_roformer_variant(
 
     elif canonical in PATCH_FFN_PROFILES:
         prof = PATCH_FFN_PROFILES[canonical]
-        static_layers = int(prof["static_layers"])
         slow_heads = max(1, int(round(heads * float(prof["slow_head_ratio"]))))
         slow_v_dim = max(1, dim_head // 4)
         slow_v_width = slow_heads * slow_v_dim
         slow_stride = int(prof["slow_stride"])
-        ffn_strides = tuple(prof["ffn_strides"])
-        ffn_ratios = tuple(prof["ffn_ratios"])
         with torch.random.fork_rng(devices=[]):
             for i, (_, frequency) in enumerate(model.layers):
                 attention, _ = frequency.layers[0]
@@ -1100,7 +1198,12 @@ def apply_roformer_variant(
                 norm_i = attention.norm if d_i == dim else None
                 if i < static_layers:
                     frequency.layers[0][0] = StaticBandMixer(
-                        d_i, attention.heads, attn_dropout, norm=norm_i, num_bands=num_bands
+                        d_i,
+                        attention.heads,
+                        attn_dropout,
+                        norm=norm_i,
+                        num_bands=num_bands,
+                        v_width=_scaled_static_v_width(d_i, attention.heads),
                     )
                 else:
                     frequency.layers[0][0] = SlowBandAttention(
@@ -1116,7 +1219,7 @@ def apply_roformer_variant(
                 frequency.layers[0][1] = PatchSwiGLU(
                     dim=d_i,
                     stride=ffn_strides[i],
-                    hidden=_patch_ffn_hidden(d_i, ffn_ratios[i]),
+                    hidden=_scaled_patch_ffn_hidden(d_i, ffn_ratios[i], is_first_layer=(i == 0)),
                     dropout=ff_dropout,
                 )
         model.freq_4d = True

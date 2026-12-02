@@ -104,13 +104,16 @@ class RoformerRuntimeMixin(MpsBackendMixin):
         return window
     def _active_source_indices(self): indices = getattr(self, "_pymss_source_indices", None); return None if indices is None else tuple(int(index) for index in indices)
     def _active_mask_estimators(self): indices = self._active_source_indices(); return tuple(self.mask_estimators) if indices is None else tuple(self.mask_estimators[i] for i in indices)
-    def _active_source_count(self): indices = self._active_source_indices(); return len(self.mask_estimators) if indices is None else len(indices)
+    def _active_source_count(self): indices = self._active_source_indices(); return self.num_stems if indices is None else len(indices)
     def _warm_group_cache(self, tensor):
         key = (tensor.device.type, tensor.device.index, tensor.dtype)
         if getattr(self, "_pymss_group_cache_warm_key", None) == key: return
         self.band_split.warm_group_cache(tensor.device, tensor.dtype)
         self._pymss_group_cache_warm_key = key
     def _estimate_masks(self, x):
+        shared = getattr(self, "shared_mask_estimator", None)
+        if shared is not None:
+            return shared(x, source_indices=self._active_source_indices())
         estimators = self._active_mask_estimators()
         if self._active_source_indices() is not None:
             packed = MaskEstimator.forward_packed_estimators(estimators, x)
@@ -174,6 +177,26 @@ def istft_roformer(module, stft_repr, context, length):
     # torch_npu runs complex64 transposes on the AI_CPU (~6ms each); rearrange
     # channels in the REAL domain on the vector cores instead.
     b, n, fs, t = stft_repr.shape
+    shared = getattr(module, "shared_mask_estimator", None)
+    if (
+        not torch.is_grad_enabled()
+        and n > 1
+        and shared is not None
+        and getattr(shared, "presence_threshold", 0.0) > 0.0
+    ):
+        active_mask = torch.view_as_real(stft_repr).abs().amax(dim=(0, 2, 3, 4)) > 0
+        if not bool(active_mask.all()):
+            active_idx = active_mask.nonzero(as_tuple=False).flatten()
+            if active_idx.numel() == 0:
+                hop = int(module.stft_kwargs.get("hop_length", 512))
+                out_len = int(length) if length is not None else max(1, (t - 1) * hop)
+                return stft_repr.real.new_zeros((context.batch, n, context.channels, out_len))
+            sub = istft_roformer(module, stft_repr.index_select(1, active_idx), context, length)
+            if sub.ndim == 3:
+                sub = sub.unsqueeze(1)
+            full = sub.new_zeros((context.batch, n, context.channels, sub.shape[-1]))
+            full.index_copy_(1, active_idx, sub)
+            return full
     real = (torch.view_as_real(stft_repr)
             .reshape(b, n, context.freq_bins, context.channels, t, 2)
             .permute(0, 1, 3, 2, 4, 5)

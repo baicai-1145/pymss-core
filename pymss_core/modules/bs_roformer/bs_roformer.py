@@ -1,6 +1,7 @@
 from torch.nn import Module
 from .common import (DEFAULT_FREQS_PER_BANDS, MaskEstimator, RMSNorm, RoformerRuntimeMixin, forward_bandsplit_roformer, forward_roformer_mask_core, ignore_roformer_training_kwargs, init_conformer_layers, init_roformer_band_modules, init_roformer_layers, init_roformer_runtime, init_roformer_shared_bias, init_roformer_stft, mask_to_complex_shape, roformer_freqs_per_bands_with_complex, roformer_stft_freq_bins, roformer_transformer_kwargs)
-from .variants import apply_roformer_variant, forward_roformer_variant_mask_core, normalize_roformer_variant
+from .multistem import SharedMultiStemMaskEstimator
+from .variants import PATCH_FFN_PROFILES, apply_roformer_variant, forward_roformer_variant_mask_core, normalize_roformer_variant
 class BSRoformer(RoformerRuntimeMixin, Module):
     # One class covers bs_roformer / bs_conformer: conformer=True swaps Transformer->Conformer layers
     # (identical layers.N.{0,1} state_dict layout, so checkpoints load either way).
@@ -11,6 +12,7 @@ class BSRoformer(RoformerRuntimeMixin, Module):
                  stft_window_fn=None, mask_estimator_depth=2, mlp_expansion_factor=4, use_shared_bias=False,
                  zero_dc=False, skip_connection=False, conformer=False, ff_mult=4, conv_expansion_factor=2,
                  conv_kernel_size=31, norm_output=False, use_pope=False, variant=None, layer_dims=None,
+                 shared_mask_estimator=None, num_mask_bases=None, mask_presence_threshold=0.0,
                  **kwargs):
         super().__init__()
         ignore_roformer_training_kwargs(kwargs)
@@ -29,7 +31,16 @@ class BSRoformer(RoformerRuntimeMixin, Module):
         self.final_norm, self.zero_dc = RMSNorm(dim), zero_dc
         init_roformer_stft(self, stft_n_fft, stft_hop_length, stft_win_length, stft_normalized, stft_window_fn)
         freqs = roformer_stft_freq_bins(self, stft_win_length)
-        init_roformer_band_modules(self, dim=dim, freqs_per_bands_with_complex=roformer_freqs_per_bands_with_complex(self, freqs_per_bands, freqs), num_stems=num_stems, mask_estimator_cls=self.mask_estimator_cls, mask_estimator_depth=mask_estimator_depth, mlp_expansion_factor=mlp_expansion_factor)
+        freqs_with_complex = roformer_freqs_per_bands_with_complex(self, freqs_per_bands, freqs)
+        use_shared_mask = (shared_mask_estimator is True) or (
+            shared_mask_estimator is None and num_stems > 1 and canonical_variant in PATCH_FFN_PROFILES
+        )
+        init_roformer_band_modules(self, dim=dim, freqs_per_bands_with_complex=freqs_with_complex, num_stems=0 if use_shared_mask else num_stems, mask_estimator_cls=self.mask_estimator_cls, mask_estimator_depth=mask_estimator_depth, mlp_expansion_factor=mlp_expansion_factor)
+        self.shared_mask_estimator = (
+            SharedMultiStemMaskEstimator(dim=dim, dim_inputs=freqs_with_complex, num_stems=num_stems, num_bases=num_mask_bases, presence_threshold=mask_presence_threshold)
+            if use_shared_mask
+            else None
+        )
         if canonical_variant != "baseline":
             apply_roformer_variant(self, canonical_variant, dim=dim, heads=heads, dim_head=dim_head, attn_dropout=attn_dropout, ff_dropout=ff_dropout, layer_dims=layer_dims)
     def set_mps_model_backend(self, backend=None, compute_dtype=None):
