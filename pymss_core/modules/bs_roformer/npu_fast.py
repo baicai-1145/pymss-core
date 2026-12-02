@@ -344,9 +344,10 @@ def _make_fast_bsr_forward(dft_dtype: torch.dtype):
             feats = feats.to(dtype=w0.dtype)
         x = self.band_split(feats)
         for i, (_, freq) in enumerate(self.layers):
+            x = self.layer_ins[i](x)
             x = self.convs[i](self.temporal_norms[i](x)) + x
             x = freq(x)
-        masks = self.mask_estimators[0](self.final_norm(x))
+        masks = self.mask_estimators[0](self.final_norm(self.out_up(x)))
         masks_5d = masks.float().reshape(batch, frames, freq_bins, channels, 2).permute(0, 3, 1, 2, 4)
         sr = spec_5d[..., 0].float()
         si = spec_5d[..., 1].float()

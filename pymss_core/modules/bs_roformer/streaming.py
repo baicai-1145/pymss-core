@@ -228,6 +228,8 @@ class StreamingRoformer(nn.Module):
 
         for i, (_, freq) in enumerate(self.model.layers):
             mod = self.model.convs[i]
+            if x is not None and x.shape[1] > 0:
+                x = self.model.layer_ins[i](x)
             if isinstance(mod, PooledKVAttention):
                 x = self._step_pooled_kv(i, mod, x, state, flush=flush)
             else:
@@ -237,7 +239,7 @@ class StreamingRoformer(nn.Module):
 
         if x is None or x.shape[1] == 0:
             return None
-        return self.model._estimate_masks(self.model.final_norm(x))
+        return self.model._estimate_masks(self.model.final_norm(self.model.out_up(x)))
 
     @torch.inference_mode()
     def separate_streaming(self, raw_audio: torch.Tensor, *, t_step: int = 64) -> torch.Tensor:

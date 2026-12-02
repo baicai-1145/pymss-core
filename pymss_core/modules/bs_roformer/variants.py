@@ -72,6 +72,8 @@ _CONV_TIME_SPECS: dict[str, dict[str, object]] = {
     "patch_ffn": {"dilations": (1,), "mult": 1.5, "gate_dropout": False},
     "patch_ffn_fast": {"dilations": (1,), "mult": 1.25, "gate_dropout": False},
     "patch_ffn_stream": {"dilations": (1,), "mult": 1.5, "gate_dropout": False},
+    "patch_ffn_stream_s4": {"dilations": (1,), "mult": 1.5, "gate_dropout": False},
+    "patch_ffn_stream_s4_k15": {"dilations": (1,), "mult": 1.5, "gate_dropout": False},
     "patch_ffn_causal": {"dilations": (1,), "mult": 1.5, "gate_dropout": False},
 }
 
@@ -99,6 +101,60 @@ PATCH_FFN_PROFILES: dict[str, dict[str, object]] = {
         "conv_right_pad": 7,
         "kv_window_tokens": 172,
         "kv_lookahead_blocks": 8,
+    },
+    "patch_ffn_stream_s4": {
+        # 2026-12-02 campaign production config (docs/07):
+        # stride-4 FFN at L1/L2 (quality-preserving, +0.07 dB hotstart lineage),
+        # kv69 inference window (+0.19 dB zero-shot free lunch at hop640),
+        # tuned for hop=640 (kv 69 tokens ~= 4s physical window).
+        "static_layers": STATIC_STRIDE_STATIC_LAYERS,
+        "slow_head_ratio": 0.75,
+        "slow_stride": STATIC_STRIDE_FRAME_STRIDE,
+        "ffn_strides": (1, 4, 4, 4, 4, 4),
+        "ffn_ratios": (7 / 6, 1.0, 1.0, 1.0, 1.0, 1.0),
+        "conv_right_pad": 6,
+        "kv_window_tokens": 69,
+        "kv_lookahead_blocks": 6,
+    },
+    "patch_ffn_stream_s4_k15": {
+        # same as stream_s4 plus temporal conv kernel 31 -> 15 (WSA 100ms receptive field,
+        # probe cost -0.12 dB, saves ~half the DWConv taps)
+        "static_layers": STATIC_STRIDE_STATIC_LAYERS,
+        "slow_head_ratio": 0.75,
+        "slow_stride": STATIC_STRIDE_FRAME_STRIDE,
+        "ffn_strides": (1, 4, 4, 4, 4, 4),
+        "ffn_ratios": (7 / 6, 1.0, 1.0, 1.0, 1.0, 1.0),
+        "conv_right_pad": 6,
+        "kv_window_tokens": 69,
+        "kv_lookahead_blocks": 6,
+        "conv_k": 15,
+    },
+    "patch_ffn_stream_s4": {
+        # 2026-12-02 campaign production config (docs/07):
+        # stride-4 FFN at L1/L2 (quality-preserving, +0.07 dB hotstart lineage),
+        # kv69 inference window (+0.19 dB zero-shot free lunch at hop640),
+        # tuned for hop=640 (kv 69 tokens ~= 4s physical window).
+        "static_layers": STATIC_STRIDE_STATIC_LAYERS,
+        "slow_head_ratio": 0.75,
+        "slow_stride": STATIC_STRIDE_FRAME_STRIDE,
+        "ffn_strides": (1, 4, 4, 4, 4, 4),
+        "ffn_ratios": (7 / 6, 1.0, 1.0, 1.0, 1.0, 1.0),
+        "conv_right_pad": 6,
+        "kv_window_tokens": 69,
+        "kv_lookahead_blocks": 6,
+    },
+    "patch_ffn_stream_s4_k15": {
+        # same as stream_s4 plus temporal conv kernel 31 -> 15 (WSA 100ms receptive field,
+        # probe cost -0.12 dB, saves ~half the DWConv taps)
+        "static_layers": STATIC_STRIDE_STATIC_LAYERS,
+        "slow_head_ratio": 0.75,
+        "slow_stride": STATIC_STRIDE_FRAME_STRIDE,
+        "ffn_strides": (1, 4, 4, 4, 4, 4),
+        "ffn_ratios": (7 / 6, 1.0, 1.0, 1.0, 1.0, 1.0),
+        "conv_right_pad": 6,
+        "kv_window_tokens": 69,
+        "kv_lookahead_blocks": 6,
+        "conv_k": 15,
     },
     "patch_ffn_causal": {
         "static_layers": STATIC_STRIDE_STATIC_LAYERS,
@@ -165,6 +221,11 @@ _VARIANT_DISPLAY_ALIASES: dict[str, str] = {
     "patchffnfast": "patch_ffn_fast",
     "patch_ffn_fast": "patch_ffn_fast",
     "patchffnstream": "patch_ffn_stream",
+    "patchffnstream_s4": "patch_ffn_stream_s4",
+    "patchffnstreams4": "patch_ffn_stream_s4",
+    "patch_ffn_stream_s4": "patch_ffn_stream_s4",
+    "patchffnstream_s4_k15": "patch_ffn_stream_s4_k15",
+    "patch_ffn_stream_s4_k15": "patch_ffn_stream_s4_k15",
     "patch_ffn_stream": "patch_ffn_stream",
     "patchffnstreamla32": "patch_ffn_stream",
     "patch_ffn_stream_la32": "patch_ffn_stream",
@@ -898,6 +959,7 @@ def apply_roformer_variant(
     dim_head: int,
     attn_dropout: float,
     ff_dropout: float,
+    layer_dims: "tuple[int, ...] | None" = None,
 ) -> nn.Module:
     """Rewire a freshly constructed ``BSRoformer`` into the requested mechanism variant."""
     canonical = normalize_roformer_variant(variant)
@@ -911,6 +973,20 @@ def apply_roformer_variant(
     if depth != 6 or model.skip_connection:
         raise ValueError(f"BS-RoFormer variant {canonical!r} requires depth=6 and skip_connection=False (got depth={depth}, skip_connection={model.skip_connection})")
 
+    if layer_dims is None:
+        dims = (dim,) * depth
+    else:
+        dims = tuple(int(d) for d in layer_dims)
+        if len(dims) != depth:
+            raise ValueError(f"layer_dims must have {depth} entries, got {len(dims)}")
+        if any(d <= 0 for d in dims):
+            raise ValueError(f"layer_dims must be positive, got {dims}")
+        if canonical not in PATCH_FFN_PROFILES:
+            raise ValueError(
+                f"per-layer widths (layer_dims) are only supported for patch_ffn variants, got {canonical!r}"
+            )
+    model.layer_dims = dims
+
     spec = _CONV_TIME_SPECS[canonical]
     for layer in model.layers:
         layer[0] = nn.Identity()
@@ -919,21 +995,50 @@ def apply_roformer_variant(
     conv_right_pad = patch_prof.get("conv_right_pad")
     kv_window_tokens = patch_prof.get("kv_window_tokens")
     kv_lookahead_blocks = patch_prof.get("kv_lookahead_blocks")
+    conv_k = int(patch_prof.get("conv_k", 31))
 
     with torch.random.fork_rng(devices=[]):
         conv_template = TemporalConvBlock(
             dim=dim,
             mult=float(spec["mult"]),
             dilations=tuple(spec["dilations"]),
-            k=31,
+            k=conv_k,
             dropout=ff_dropout,
             gate_dropout=bool(spec["gate_dropout"]),
             gate_first=canonical in PATCH_FFN_PROFILES,
             right_pad=None if conv_right_pad is None else int(conv_right_pad),
         )
+    # Widths are per-layer: ``dims[i]`` is the channel count inside layer i's
+    # temporal branch and both frequency sub-blocks. Deep-copying one template
+    # keeps every layer identical to the historical all-``dim`` checkpoint, so a
+    # uniform shape stays bit-for-bit RNG/state_dict compatible; only the layers
+    # that actually change width are rebuilt below.
     model.convs = nn.ModuleList(copy.deepcopy(conv_template) for _ in range(depth))
-    model.temporal_norms = nn.ModuleList(RMSNorm(dim) for _ in range(depth))
+    model.temporal_norms = nn.ModuleList(RMSNorm(dims[i]) for i in range(depth))
+    model.layer_ins = nn.ModuleList([nn.Identity() for _ in range(depth)])
+    model.out_up = nn.Identity()
     model.freq_4d = False
+
+    prev_dim = dim
+    for i in range(depth):
+        if dims[i] != prev_dim:
+            model.layer_ins[i] = nn.Sequential(RMSNorm(prev_dim), nn.Linear(prev_dim, dims[i], bias=False))
+        if dims[i] != dim:
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(6600 + i)
+                model.convs[i] = TemporalConvBlock(
+                    dim=dims[i],
+                    mult=float(spec["mult"]),
+                    dilations=tuple(spec["dilations"]),
+                    k=conv_k,
+                    dropout=ff_dropout,
+                    gate_dropout=bool(spec["gate_dropout"]),
+                    gate_first=canonical in PATCH_FFN_PROFILES,
+                    right_pad=None if conv_right_pad is None else int(conv_right_pad),
+                )
+        prev_dim = dims[i]
+    if dims[-1] != dim:
+        model.out_up = nn.Sequential(RMSNorm(dims[-1]), nn.Linear(dims[-1], dim, bias=False))
 
     rotary = model.layers[0][1].layers[0][0].rotary_embed
 
@@ -943,7 +1048,7 @@ def apply_roformer_variant(
             pkv_heads = min(2, heads)
             for i in POOL_KV_ATTENTION_LAYERS:
                 model.convs[i] = PooledKVAttention(
-                    dim,
+                    dims[i],
                     rotary,
                     attn_dropout,
                     head_dim=dim_head,
@@ -988,25 +1093,30 @@ def apply_roformer_variant(
             for i, (_, frequency) in enumerate(model.layers):
                 attention, _ = frequency.layers[0]
                 torch.manual_seed(6500 + i)
+                d_i = dims[i]
+                # A narrowed layer cannot reuse the transformer's full-width
+                # RMSNorm gamma; the parameter lives at the same state-dict path
+                # either way, so full-width layers still share the original.
+                norm_i = attention.norm if d_i == dim else None
                 if i < static_layers:
                     frequency.layers[0][0] = StaticBandMixer(
-                        dim, attention.heads, attn_dropout, norm=attention.norm, num_bands=num_bands
+                        d_i, attention.heads, attn_dropout, norm=norm_i, num_bands=num_bands
                     )
                 else:
                     frequency.layers[0][0] = SlowBandAttention(
-                        dim,
+                        d_i,
                         slow_heads,
                         dim_head,
                         slow_v_width,
                         slow_stride,
                         attn_dropout,
                         attention.rotary_embed,
-                        norm=attention.norm,
+                        norm=norm_i,
                     )
                 frequency.layers[0][1] = PatchSwiGLU(
-                    dim=dim,
+                    dim=d_i,
                     stride=ffn_strides[i],
-                    hidden=_patch_ffn_hidden(dim, ffn_ratios[i]),
+                    hidden=_patch_ffn_hidden(d_i, ffn_ratios[i]),
                     dropout=ff_dropout,
                 )
         model.freq_4d = True
@@ -1074,10 +1184,11 @@ def forward_roformer_variant_mask_core(model: nn.Module, stft_repr: torch.Tensor
         features = features.to(dtype=weights.dtype)
     x = model.band_split(features)
     for i, (_, freq) in enumerate(model.layers):
+        x = model.layer_ins[i](x)
         x = model.convs[i](model.temporal_norms[i](x)) + x
         if model.freq_4d:
             x = freq(x)
         else:
             _, _, f, d = x.shape
             x = freq(x.reshape(b * t, f, d)).reshape(b, t, f, d)
-    return model._estimate_masks(model.final_norm(x))
+    return model._estimate_masks(model.final_norm(model.out_up(x)))

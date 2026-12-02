@@ -10,7 +10,8 @@ class BSRoformer(RoformerRuntimeMixin, Module):
                  flash_attn=True, stft_n_fft=2048, stft_hop_length=512, stft_win_length=2048, stft_normalized=False,
                  stft_window_fn=None, mask_estimator_depth=2, mlp_expansion_factor=4, use_shared_bias=False,
                  zero_dc=False, skip_connection=False, conformer=False, ff_mult=4, conv_expansion_factor=2,
-                 conv_kernel_size=31, norm_output=False, use_pope=False, variant=None, **kwargs):
+                 conv_kernel_size=31, norm_output=False, use_pope=False, variant=None, layer_dims=None,
+                 **kwargs):
         super().__init__()
         ignore_roformer_training_kwargs(kwargs)
         canonical_variant = normalize_roformer_variant(variant)
@@ -30,7 +31,7 @@ class BSRoformer(RoformerRuntimeMixin, Module):
         freqs = roformer_stft_freq_bins(self, stft_win_length)
         init_roformer_band_modules(self, dim=dim, freqs_per_bands_with_complex=roformer_freqs_per_bands_with_complex(self, freqs_per_bands, freqs), num_stems=num_stems, mask_estimator_cls=self.mask_estimator_cls, mask_estimator_depth=mask_estimator_depth, mlp_expansion_factor=mlp_expansion_factor)
         if canonical_variant != "baseline":
-            apply_roformer_variant(self, canonical_variant, dim=dim, heads=heads, dim_head=dim_head, attn_dropout=attn_dropout, ff_dropout=ff_dropout)
+            apply_roformer_variant(self, canonical_variant, dim=dim, heads=heads, dim_head=dim_head, attn_dropout=attn_dropout, ff_dropout=ff_dropout, layer_dims=layer_dims)
     def set_mps_model_backend(self, backend=None, compute_dtype=None):
         super().set_mps_model_backend(backend, compute_dtype)
         if self.use_pope or self.variant != "baseline": self.mps_model_backend = "torch"
